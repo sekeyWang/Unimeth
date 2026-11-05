@@ -84,8 +84,7 @@ def resolve_pipeline_layout(
     )
 
 
-def should_sort_and_index_bam(args) -> bool:
-    """Return whether the resolved streaming BAM mode requires coordinates."""
+def _is_aligned_bam(args) -> bool:
     bam_mode = getattr(args, "resolved_bam_mode", None)
     if bam_mode is None:
         bam_mode = getattr(args, "bam_mode", None)
@@ -762,6 +761,8 @@ def _writer_worker_impl(
     failed = True
     try:
         if bam_work is not None:
+            aligned_bam = _is_aligned_bam(args)
+            sort_bam = aligned_bam and getattr(args, "sort_bam", True)
             Path(bam_work).parent.mkdir(parents=True, exist_ok=True)
             bam_writer = stack.enter_context(
                 AggregationBAMWriter(
@@ -773,6 +774,7 @@ def _writer_worker_impl(
                     ),
                     keep_mv=getattr(args, "keep_mv", False),
                     threads=bam_write_threads,
+                    mark_unsorted=aligned_bam and not sort_bam,
                 )
             )
         if tsv_work is not None:
@@ -885,7 +887,7 @@ def _writer_worker_impl(
             bam_final,
             bam_work,
             threads=bam_finalize_threads,
-            sort_and_index=should_sort_and_index_bam(args),
+            sort_and_index=sort_bam,
             index_threads=bam_finalize_threads,
         )
     if tsv_work is not None:

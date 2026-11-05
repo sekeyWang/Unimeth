@@ -77,6 +77,8 @@ class AggregationBAMWriter:
         record_reader,
         keep_mv: bool = False,
         threads: int = 1,
+        *,
+        mark_unsorted: bool = False,
     ):
         if record_reader is None:
             raise ValueError("record_reader is required")
@@ -85,15 +87,21 @@ class AggregationBAMWriter:
         self.keep_mv = keep_mv
         self.threads = max(1, int(threads or 1))
         
-        # Initialize output BAM with template header
-        template = pysam.AlignmentFile(template_bam_path, "rb")
+        template = pysam.AlignmentFile(template_bam_path, "rb", check_sq=False)
+        header = template.header
+        template.close()
+        if mark_unsorted:
+            header = header.to_dict()
+            hd = header.setdefault("HD", {"VN": "1.6"})
+            hd["SO"] = "unsorted"
+            hd.pop("SS", None)
+            hd.pop("GO", None)
         self.output_bam = pysam.AlignmentFile(
             output_path,
             "wb",
-            header=template.header,
+            header=header,
             threads=self.threads,
         )
-        template.close()
         
         # Buffer state: OrderedDict maintains insertion order
         self.buffer: Dict[Any, ReadBuffer] = OrderedDict()

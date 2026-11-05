@@ -1,6 +1,10 @@
 Changelog
 =========
 
+Unreleased
+----------
+- Add ``--sort_bam no`` to skip sorting and indexing aligned BAM output
+
 v0.3.4
 ------
 - Update dependencies and installation instructions

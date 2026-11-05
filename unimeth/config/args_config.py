@@ -169,6 +169,8 @@ Model Types:
                                 '(default: auto, 2 per visible GPU)')
         parser.add_argument('--bam_mode', choices=['auto', 'aligned', 'unaligned'], default='auto',
                            help='BAM interpretation: auto-detect, aligned, or unaligned (default: auto)')
+        parser.add_argument('--sort_bam', type=_parse_yes_no, default=True, metavar='{yes,no}',
+                           help='Coordinate-sort and index aligned BAM output (default: yes)')
         parser.add_argument('--mapq', dest='mapq_thres', type=int, default=1,
                            help='Minimum mapping quality in aligned BAM mode (default: 1)')
         parser.add_argument('--identity', dest='identity_thres', type=float, default=0.0,

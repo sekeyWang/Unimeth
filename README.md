@@ -272,4 +272,4 @@ This project is licensed under the BSD 3-Clause Clear License. See [LICENSE](LIC
 - [x] After the official POD5 Conda packages are fixed, update UniMeth's Conda package, dependencies, and installation instructions.
 - [x] Create a new `envs/environment-gpu.yml` after the Conda installation path is working.
 - [x] Module for methylation frequency calculation.
-- [ ] Make bam sorting and indexing optional.
+- [x] Make BAM sorting and indexing optional.
