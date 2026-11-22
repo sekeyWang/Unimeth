@@ -1368,32 +1368,52 @@ class MultiprocessInferencePipeline:
                             logger.info("Finalizing BAM output...")
                     elif isinstance(message, WriterDone):
                         writer_done = message
+                        logger.info(
+                            "Output finalized: %s",
+                            message.bam_path or message.tsv_path,
+                        )
             finally:
                 progress.close()
 
-            gpu_join_deadline = time.monotonic() + _PROCESS_JOIN_SECONDS
-            for process in gpu_processes:
-                process.join(
-                    timeout=max(0.0, gpu_join_deadline - time.monotonic())
+            join_deadline = time.monotonic() + _PROCESS_JOIN_SECONDS
+            while any(process.is_alive() for process in processes):
+                self._raise_on_dead_child(processes)
+                if not batch_consumers_done.is_set() and all(
+                    process.exitcode == 0 for process in gpu_processes
+                ):
+                    batch_consumers_done.set()
+                    join_deadline = time.monotonic() + _PROCESS_JOIN_SECONDS
+
+                remaining = join_deadline - time.monotonic()
+                if remaining <= 0:
+                    alive = [
+                        process.name for process in processes if process.is_alive()
+                    ]
+                    raise RuntimeError(
+                        "Output files are finalized, but pipeline processes "
+                        "did not exit: " + ", ".join(alive)
+                    )
+                try:
+                    message = status_queue.get(
+                        timeout=min(_QUEUE_POLL_SECONDS, remaining)
+                    )
+                except queue.Empty:
+                    continue
+                if isinstance(message, PipelineFailure):
+                    raise MultiprocessInferenceError(message)
+                normalization_warning.handle(message)
+                collected_batcher = self._apply_status_message(
+                    message,
+                    reader_stats,
+                    feature_done,
+                    gpu_done,
                 )
-            self._raise_on_dead_child(gpu_processes)
-            alive_gpu_workers = [
-                process.name for process in gpu_processes if process.is_alive()
-            ]
-            if alive_gpu_workers:
-                raise RuntimeError(
-                    "model processes did not exit: "
-                    + ", ".join(alive_gpu_workers)
-                )
-            batch_consumers_done.set()
+                if collected_batcher is not None:
+                    batcher_done = collected_batcher
+
             for process in processes:
-                process.join(timeout=_PROCESS_JOIN_SECONDS)
+                process.join(timeout=0)
             self._raise_on_dead_child(processes)
-            alive = [process.name for process in processes if process.is_alive()]
-            if alive:
-                raise RuntimeError(
-                    "pipeline processes did not exit: " + ", ".join(alive)
-                )
 
             while True:
                 try:
