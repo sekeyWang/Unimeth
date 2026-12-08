@@ -12,6 +12,7 @@ import contextlib
 import logging
 import os
 import queue
+import signal
 import threading
 import time
 import traceback
@@ -19,15 +20,16 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from tqdm import tqdm
-
 from unimeth.inference.feature_pipeline import NormalizationCheckResult
 from unimeth.inference.progress import RecordCompletionTracker, format_compact_count
+from unimeth.inference.resume import ReaderCursor
 
 
 logger = logging.getLogger(__name__)
 _QUEUE_POLL_SECONDS = 0.1
 _PROCESS_JOIN_SECONDS = 30.0
+_TERMINATION_GRACE_SECONDS = 2.0
+_FORCE_JOIN_SECONDS = 2.0
 _PROGRESS_UPDATE_INTERVAL_SECONDS = 0.5
 
 
@@ -165,6 +167,36 @@ class PredictionStreamEnd:
 
 
 @dataclass(frozen=True)
+class RegisterInput:
+    cursor: ReaderCursor
+    offsets: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class NoOutputRecords:
+    offsets: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class FeatureStreamDrained:
+    pass
+
+
+@dataclass(frozen=True)
+class WriterReady:
+    cursor: ReaderCursor | None = None
+    pending_offsets: tuple[int, ...] = ()
+    records: int = 0
+
+
+@dataclass(frozen=True)
+class WriterCheckpoint:
+    records: int
+    pending_records: int
+    elapsed: float
+
+
+@dataclass(frozen=True)
 class ReaderProgress:
     stats: dict[str, int]
 
@@ -172,6 +204,9 @@ class ReaderProgress:
 @dataclass(frozen=True)
 class ReaderDone:
     stats: dict[str, int]
+    registration_groups: int = 0
+    registered_records: int = 0
+    registration_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -258,6 +293,56 @@ class PipelineCancelled(RuntimeError):
     """Internal signal used to unwind a child after another child fails."""
 
 
+class CancellationFlag:
+    """A shared zero-to-one flag without a lock a killed child could retain."""
+
+    def __init__(self, context):
+        self._value = context.RawValue("b", 0)
+
+    def is_set(self):
+        return bool(self._value.value)
+
+    def set(self):
+        self._value.value = 1
+
+
+class _CoordinatorSignal:
+    """Cancel on SIGTERM and let any in-progress child start finish first."""
+
+    def __init__(self, stop_event):
+        self.stop_event = stop_event
+        self.received = False
+        self.cleaning_up = False
+        self._previous = None
+        self._starting = False
+
+    def install(self):
+        if threading.current_thread() is threading.main_thread():
+            self._previous = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, self._on_sigterm)
+
+    def restore(self):
+        if self._previous is not None:
+            signal.signal(signal.SIGTERM, self._previous)
+
+    def _on_sigterm(self, signum, _frame):
+        if self.received:
+            return  # Allow the first signal's cleanup to finish.
+        self.received = True
+        self.stop_event.set()
+        if not self._starting and not self.cleaning_up:
+            raise SystemExit(128 + signum)
+
+    def start(self, process):
+        self._starting = True
+        try:
+            process.start()
+        finally:
+            self._starting = False
+        if self.received:
+            raise SystemExit(128 + signal.SIGTERM)
+
+
 class MultiprocessInferenceError(RuntimeError):
     """Raised in the main process when a pipeline component fails."""
 
@@ -319,6 +404,13 @@ def _get_bounded(source_queue, stop_event):
         except queue.Empty:
             continue
     raise PipelineCancelled("pipeline cancellation requested")
+
+
+def _check_writer_active(stop_event, parent) -> None:
+    if parent is not None and not parent.is_alive():
+        stop_event.set()
+    if stop_event.is_set():
+        raise PipelineCancelled("pipeline cancellation requested")
 
 
 def _configure_batcher_torch_threads(torch_module) -> None:
@@ -397,13 +489,23 @@ def _reader_worker_impl(
     stop_event,
     consumers: int,
     bam_threads: int,
+    resume_start: WriterReady | None = None,
+    writer_queue=None,
+    registration_ack=None,
 ) -> None:
     from unimeth.ioutils.reader.bam_stream import (
+        BamOffsetReader,
+        BamStreamItem,
+        BamStreamStats,
         BamStreamReader,
         SerializedBamStreamItem,
+        get_signal_read_id,
+        get_signal_source_hint,
     )
     from unimeth.inference.feature_pipeline import RecordStreamEnd
+    from unimeth.inference.resume import REGISTRATION_BYTES, REGISTRATION_RECORDS
 
+    cursor = resume_start.cursor if resume_start is not None else None
     reader = BamStreamReader(
         args.bam_dir,
         bam_mode=getattr(args, "resolved_bam_mode", getattr(args, "bam_mode", "auto")),
@@ -414,25 +516,91 @@ def _reader_worker_impl(
         chromosome_filter=getattr(args, "chr", "|"),
         threads=bam_threads,
         limit=getattr(args, "limit", None),
+        track_cursor=cursor is not None,
+        start_offset=cursor.next_offset if cursor is not None else None,
+        initial_stats=cursor.stats if cursor is not None else None,
     )
     lookup_size = max(1, int(getattr(args, "signal_lookup_batch_size", 8)))
+
+    def dispatch(records):
+        for start in range(0, len(records), lookup_size):
+            _put_bounded(record_queue, tuple(records[start:start + lookup_size]), stop_event)
+
+    if cursor is not None and resume_start.pending_offsets:
+        with BamOffsetReader(args.bam_dir) as replay_reader:
+            replay = []
+            for key in resume_start.pending_offsets:
+                bam_record = replay_reader.get_record(key)
+                replay.append(SerializedBamStreamItem.from_item(BamStreamItem(
+                    key, get_signal_read_id(bam_record),
+                    get_signal_source_hint(bam_record), bam_record,
+                )))
+                if len(replay) >= lookup_size:
+                    dispatch(replay)
+                    replay = []
+            if replay:
+                dispatch(replay)
+
+    registration_groups = registered_records = 0
+    registration_seconds = 0.0
+
+    def register_and_dispatch(records, *, complete=False):
+        nonlocal registration_groups, registered_records, registration_seconds
+        registered_at = time.perf_counter()
+        _put_bounded(writer_queue, RegisterInput(
+            ReaderCursor(reader.next_offset, asdict(reader.stats), complete),
+            tuple(item.output_record_key for item in records),
+        ), stop_event)
+        while not registration_ack.acquire(timeout=_QUEUE_POLL_SECONDS):
+            if stop_event.is_set():
+                raise PipelineCancelled("pipeline cancellation requested")
+        if records:
+            registration_groups += 1
+            registered_records += len(records)
+            registration_seconds += time.perf_counter() - registered_at
+            dispatch(records)
+
     batch = []
+    batch_bytes = 0
     last_progress = time.monotonic()
-    for item in reader:
-        batch.append(SerializedBamStreamItem.from_item(item))
-        if len(batch) >= lookup_size:
-            _put_bounded(record_queue, tuple(batch), stop_event)
+    if cursor is not None and cursor.input_complete:
+        reader.stats = BamStreamStats(**cursor.stats)
+        items = ()
+    else:
+        items = iter(reader)
+    for item in items:
+        serialized = SerializedBamStreamItem.from_item(item)
+        batch.append(serialized)
+        if cursor is not None:
+            batch_bytes += len(serialized.sam_record)
+            group_full = (
+                len(batch) >= max(lookup_size, REGISTRATION_RECORDS)
+                or batch_bytes >= REGISTRATION_BYTES
+            )
+        else:
+            group_full = len(batch) >= lookup_size
+        if group_full:
+            if cursor is not None:
+                register_and_dispatch(batch)
+            else:
+                dispatch(batch)
             now = time.monotonic()
             if _progress_update_due(last_progress, now):
                 status_queue.put(ReaderProgress(asdict(reader.stats)))
                 last_progress = now
             batch = []
-    if batch:
-        _put_bounded(record_queue, tuple(batch), stop_event)
+            batch_bytes = 0
+    if cursor is not None and not cursor.input_complete:
+        register_and_dispatch(batch, complete=True)
+        status_queue.put(ReaderProgress(asdict(reader.stats)))
+    elif batch:
+        dispatch(batch)
         status_queue.put(ReaderProgress(asdict(reader.stats)))
     for _ in range(consumers):
         _put_bounded(record_queue, RecordStreamEnd(), stop_event)
-    status_queue.put(ReaderDone(asdict(reader.stats)))
+    status_queue.put(ReaderDone(
+        asdict(reader.stats), registration_groups, registered_records, registration_seconds,
+    ))
 
 
 def _feature_worker_impl(
@@ -464,6 +632,10 @@ def _feature_worker_impl(
     try:
         for serialized_batch in iter_record_batches(record_queue, stop_event):
             bam_batch = tuple(item.restore(bam_header) for item in serialized_batch)
+            skipped = (
+                {item.output_record_key for item in bam_batch}
+                if getattr(args, "resume", False) else None
+            )
             for bundle in processor.process(bam_batch):
                 patches = tuple(bundle.patches)
                 if normalization_check is not None:
@@ -473,13 +645,19 @@ def _feature_worker_impl(
                         normalization_check = None
                 if patches:
                     yielded_patches += len(patches)
+                    if skipped is not None:
+                        skipped.remove(bundle.output_record_key)
                 else:
                     records_without_patches += 1
+                    if skipped is not None:
+                        continue
                 _put_bounded(
                     feature_queue,
                     FeatureRecordBundle(bundle.output_record_key, patches),
                     stop_event,
                 )
+            if skipped:
+                _put_bounded(feature_queue, NoOutputRecords(tuple(skipped)), stop_event)
     finally:
         processor.close()
     _put_bounded(feature_queue, FeatureStreamEnd(worker_id), stop_event)
@@ -503,6 +681,7 @@ def _batcher_worker_impl(
     feature_workers: int,
     model_workers: int,
     consumer_release_event,
+    writer_queue=None,
 ) -> None:
     import torch
 
@@ -548,6 +727,9 @@ def _batcher_worker_impl(
         if isinstance(message, FeatureStreamEnd):
             ended += 1
             continue
+        if isinstance(message, NoOutputRecords) and writer_queue is not None:
+            _put_bounded(writer_queue, message, stop_event)
+            continue
         if not isinstance(message, FeatureRecordBundle):
             raise TypeError(f"unexpected feature message: {type(message).__name__}")
         for patch in message.patches:
@@ -559,11 +741,13 @@ def _batcher_worker_impl(
         emit(sample)
     if pending:
         emit_pending()
+    if writer_queue is not None:
+        _put_bounded(writer_queue, FeatureStreamDrained(), stop_event)
     for _ in range(model_workers):
         _put_bounded(model_queue, ModelStreamEnd(), stop_event)
     status_queue.put(BatcherDone(batches=batch_id, patches=patch_count))
     # PyTorch shared-memory senders must outlive every process using their tensors.
-    while not consumer_release_event.wait(_QUEUE_POLL_SECONDS):
+    while not consumer_release_event.acquire(timeout=_QUEUE_POLL_SECONDS):
         if stop_event.is_set():
             return
 
@@ -726,6 +910,117 @@ def _gpu_worker_impl(
     )
 
 
+def _write_bam_predictions(writer, message):
+    writer.write_batch(
+        preds=message.preds,
+        methy=message.methy,
+        read_ids=message.read_ids,
+        chrs=message.chrs,
+        strands=message.strands,
+        ref_pos=message.ref_pos,
+        read_pos=message.read_pos,
+        patch_pos=message.patch_pos,
+        patch_idx=message.patch_idx,
+        total_patches=message.total_patches,
+        output_record_keys=message.output_record_keys,
+    )
+
+
+def _stream_resumable_bam(
+    args, store, prediction_queue, status_queue, stop_event,
+    model_workers, bam_write_threads, registration_ack,
+) -> tuple[int, int]:
+    from multiprocessing import parent_process
+
+    from unimeth.inference.resume import CHECKPOINT_SECONDS, ResumeError, ResumeLedger
+    from unimeth.ioutils.reader.bam_stream import BamOffsetReader
+    from unimeth.ioutils.writer.bam_aggregation import AggregationBAMWriter
+
+    parent = parent_process()
+    ledger = ResumeLedger(store.state)
+    ended = set()
+    feature_done = False
+    batches = sites = part_start = 0
+    last_progress = time.monotonic()
+    last_reported = (store.state.records, 0, 0, ledger.cursor.next_offset)
+    deadline = None
+    dirty = False
+
+    with BamOffsetReader(args.bam_dir) as reader, AggregationBAMWriter(
+        output_path=str(store.next_part),
+        template_bam_path=args.bam_dir,
+        record_reader=reader,
+        keep_mv=getattr(args, "keep_mv", False),
+        threads=bam_write_threads,
+        pending_offsets=ledger.pending,
+    ) as writer:
+        status_queue.put(WriterReady(
+            store.state.cursor, store.state.pending_offsets, store.state.records,
+        ))
+        while len(ended) < model_workers or not feature_done or not ledger.cursor.input_complete:
+            _check_writer_active(stop_event, parent)
+            try:
+                message = prediction_queue.get(timeout=_QUEUE_POLL_SECONDS)
+            except queue.Empty:
+                message = None
+            if message is not None and deadline is None:
+                deadline = time.monotonic() + CHECKPOINT_SECONDS
+            if isinstance(message, RegisterInput):
+                ledger.register(message.cursor, message.offsets)
+                dirty = True
+                registration_ack.release()
+            elif isinstance(message, NoOutputRecords):
+                for key in message.offsets:
+                    if key in writer.buffer:
+                        raise ResumeError(f"BAM offset {key} has patches and a skip message")
+                    ledger.finish(key)
+                dirty = True
+            elif isinstance(message, FeatureStreamDrained):
+                if feature_done:
+                    raise ResumeError("Duplicate feature stream end")
+                feature_done = True
+            elif isinstance(message, PredictionStreamEnd):
+                if message.worker_id in ended or not 0 <= message.worker_id < model_workers:
+                    raise ResumeError(f"Unexpected model worker end: {message.worker_id}")
+                ended.add(message.worker_id)
+            elif isinstance(message, PredictionBatch):
+                pending_before = len(ledger.pending)
+                _write_bam_predictions(writer, message)
+                dirty |= len(ledger.pending) != pending_before
+                batches += 1
+                sites += message.site_count
+            elif message is not None:
+                raise TypeError(f"Unexpected BAM writer message: {type(message).__name__}")
+
+            now = time.monotonic()
+            written = writer.stats["records_written"]
+            if _progress_update_due(last_progress, now):
+                records = store.state.records + written - part_start
+                progress = (records, batches, sites, ledger.cursor.next_offset)
+                if progress != last_reported:
+                    status_queue.put(WriterProgress(records, batches, sites))
+                    last_reported = progress
+                last_progress = now
+            if dirty and deadline is not None and now >= deadline:
+                writer.close_output()
+                store.commit_part(ledger, written - part_start)
+                status_queue.put(WriterCheckpoint(
+                    store.state.records, len(ledger.pending), time.monotonic() - now,
+                ))
+                writer.open_output(str(store.next_part))
+                part_start = written
+                dirty = False
+                deadline = time.monotonic() + CHECKPOINT_SECONDS
+
+        _check_writer_active(stop_event, parent)
+        ledger.require_finished()
+        if writer.buffer:
+            raise ResumeError("BAM output still contains incomplete records")
+        writer.close_output()
+        store.commit_part(ledger, writer.stats["records_written"] - part_start, finished=True)
+    return batches, sites
+
+
 def _writer_worker_impl(
     args,
     output_format: str,
@@ -736,7 +1031,7 @@ def _writer_worker_impl(
     bam_write_threads: int,
     bam_finalize_threads: int,
 ) -> None:
-    import torch
+    from multiprocessing import parent_process
 
     from unimeth.ioutils.reader.bam_stream import BamOffsetReader
     from unimeth.ioutils.writer.bam_aggregation import AggregationBAMWriter
@@ -752,6 +1047,8 @@ def _writer_worker_impl(
         bam_final = str(normalize_bam_path(args.bam_out_dir or args.out_dir))
         bam_work = bam_final
     if output_format in ("tsv", "both"):
+        import torch
+
         tsv_final = str(args.tsv_out_dir or args.out_dir)
         if getattr(args, "gzip", False) and not tsv_final.endswith(".gz"):
             tsv_final = f"{tsv_final}.gz"
@@ -790,8 +1087,13 @@ def _writer_worker_impl(
         record_tracker = RecordCompletionTracker() if bam_writer is None else None
         records = 0
         last_progress = time.monotonic()
+        parent = parent_process()
         while ended < model_workers:
-            message = _get_bounded(prediction_queue, stop_event)
+            _check_writer_active(stop_event, parent)
+            try:
+                message = prediction_queue.get(timeout=_QUEUE_POLL_SECONDS)
+            except queue.Empty:
+                continue
             if isinstance(message, PredictionStreamEnd):
                 ended += 1
                 continue
@@ -800,8 +1102,6 @@ def _writer_worker_impl(
                     f"unexpected prediction message: {type(message).__name__}"
                 )
 
-            preds = torch.from_numpy(message.preds)
-            methy = torch.from_numpy(message.methy)
             if tsv_writer is not None:
                 if any(
                     value is None
@@ -816,8 +1116,8 @@ def _writer_worker_impl(
                         "TSV prediction metadata is missing from a model batch"
                     )
                 tsv_writer.write_batch(
-                    preds=preds,
-                    methy=methy,
+                    preds=torch.from_numpy(message.preds),
+                    methy=torch.from_numpy(message.methy),
                     read_ids=message.read_ids,
                     chrs=message.chrs,
                     strands=message.strands,
@@ -827,19 +1127,7 @@ def _writer_worker_impl(
                     patch_pos=message.patch_pos,
                 )
             if bam_writer is not None:
-                bam_writer.write_batch(
-                    preds=preds,
-                    methy=methy,
-                    read_ids=message.read_ids,
-                    chrs=message.chrs,
-                    strands=message.strands,
-                    ref_pos=message.ref_pos,
-                    read_pos=message.read_pos,
-                    patch_pos=message.patch_pos,
-                    patch_idx=message.patch_idx,
-                    total_patches=message.total_patches,
-                    output_record_keys=message.output_record_keys,
-                )
+                _write_bam_predictions(bam_writer, message)
                 records = int(bam_writer.stats["records_written"])
             else:
                 records += record_tracker.update_batch(
@@ -910,6 +1198,9 @@ def _reader_worker(
     stop_event,
     consumers: int,
     bam_threads: int,
+    resume_start=None,
+    writer_queue=None,
+    registration_ack=None,
 ) -> None:
     _guarded_worker(
         "BAM reader",
@@ -923,6 +1214,9 @@ def _reader_worker(
         stop_event,
         consumers,
         bam_threads,
+        resume_start,
+        writer_queue,
+        registration_ack,
     )
 
 
@@ -952,6 +1246,7 @@ def _batcher_worker(
     feature_workers,
     model_workers,
     consumer_release_event,
+    writer_queue=None,
 ) -> None:
     _guarded_worker(
         "batcher",
@@ -968,6 +1263,7 @@ def _batcher_worker(
         feature_workers,
         model_workers,
         consumer_release_event,
+        writer_queue,
     )
 
 
@@ -997,13 +1293,16 @@ def _writer_worker(
     model_workers,
     bam_write_threads,
     bam_finalize_threads,
+    registration_ack=None,
+    start_writing=None,
+    prediction_precision="cpu-fp32",
 ) -> None:
     _guarded_worker(
         "writer",
         None,
         status_queue,
         stop_event,
-        _writer_worker_impl,
+        _locked_writer_worker_impl,
         args,
         output_format,
         prediction_queue,
@@ -1012,7 +1311,72 @@ def _writer_worker(
         model_workers,
         bam_write_threads,
         bam_finalize_threads,
+        registration_ack,
+        start_writing,
+        prediction_precision,
     )
+
+
+def _locked_writer_worker_impl(
+    args, output_format, prediction_queue, status_queue, stop_event,
+    model_workers, bam_write_threads, bam_finalize_threads, registration_ack,
+    start_writing=None,
+    prediction_precision="cpu-fp32",
+) -> None:
+    from unimeth.inference.resume import ResumeDirectory, ResumeError, output_lock, resume_dir_for
+    from multiprocessing import parent_process
+
+    pipeline = MultiprocessInferencePipeline(args, output_format)
+    outputs = pipeline._final_output_paths()
+    parent = parent_process()
+    with contextlib.ExitStack() as locks:
+        for path in sorted(set(outputs)):
+            locks.enter_context(output_lock(path))
+        if not getattr(args, "resume", False):
+            for path in outputs:
+                sidecar = resume_dir_for(path)
+                if sidecar.exists() or sidecar.is_symlink():
+                    raise ResumeError(
+                        f"Resume state exists for {path}. Use --resume or choose a new output path."
+                    )
+            status_queue.put(WriterReady())
+            if start_writing is not None:
+                while not start_writing.acquire(timeout=_QUEUE_POLL_SECONDS):
+                    _check_writer_active(stop_event, parent)
+                _check_writer_active(stop_event, parent)
+            pipeline._cleanup_output_artifacts()
+            return _writer_worker_impl(
+                args, output_format, prediction_queue, status_queue, stop_event,
+                model_workers, bam_write_threads, bam_finalize_threads,
+            )
+
+        from unimeth.inference.resume import task_identity
+        from unimeth.ioutils.writer.bam_finalize import finalize_resume_bam
+
+        (bam_final,) = outputs
+        sort_bam = should_sort_and_index_bam(args)
+        store = ResumeDirectory(
+            bam_final, task_identity(args, sort_bam, prediction_precision),
+            (*pipeline._output_artifacts_to_clear(), *pipeline._bam_index_paths(bam_final)),
+        )
+        batches = sites = 0
+        if store.state.phase == "inference":
+            batches, sites = _stream_resumable_bam(
+                args, store, prediction_queue, status_queue, stop_event,
+                model_workers, bam_write_threads, registration_ack,
+            )
+            status_queue.put(WriterFinalizing(
+                store.state.records, batches, sites, 0, str(bam_final), None,
+            ))
+        elif store.state.phase != "complete":
+            status_queue.put(WriterFinalizing(
+                store.state.records, batches, sites, 0, str(bam_final), None,
+            ))
+        finalize_resume_bam(
+            store, sort_and_index=sort_bam, threads=bam_finalize_threads,
+            check_active=lambda: _check_writer_active(stop_event, parent),
+        )
+        status_queue.put(WriterDone(store.state.records, batches, sites, 0, str(bam_final), None))
 
 
 class MultiprocessInferencePipeline:
@@ -1021,6 +1385,11 @@ class MultiprocessInferencePipeline:
     def __init__(self, args, output_format: str):
         if output_format not in ("bam", "tsv", "both"):
             raise ValueError(f"unsupported output format: {output_format}")
+        if getattr(args, "resume", False):
+            if output_format != "bam":
+                raise ValueError("--resume requires --output_format bam")
+            if not getattr(args, "model_dir", None):
+                raise ValueError("--resume requires a fixed model checkpoint (--model)")
         self.args = args
         self.output_format = output_format
         if output_format in ("bam", "both"):
@@ -1081,6 +1450,31 @@ class MultiprocessInferencePipeline:
             paths.append(final)
         return tuple(paths)
 
+    def _final_output_paths(self) -> tuple[Path, ...]:
+        from unimeth.ioutils.writer.bam_finalize import normalize_bam_path
+
+        paths = []
+        if self.output_format in ("bam", "both"):
+            paths.append(normalize_bam_path(self.args.bam_out_dir or self.args.out_dir))
+        if self.output_format in ("tsv", "both"):
+            final = str(self.args.tsv_out_dir or self.args.out_dir)
+            if getattr(self.args, "gzip", False) and not final.endswith(".gz"):
+                final = f"{final}.gz"
+            paths.append(Path(final))
+        # Resolving an output symlink would lock its target while cleanup
+        # unlinks the symlink and the writer creates a different file.
+        for path in paths:
+            if path.is_symlink():
+                raise ValueError(f"Output path must not be a symbolic link: {path}")
+        return tuple(path.parent.resolve() / path.name for path in paths)
+
+    @staticmethod
+    def _bam_index_paths(final: Path) -> set[Path]:
+        return {
+            Path(f"{final}.bai"), Path(f"{final}.csi"),
+            final.with_suffix(".bai"), final.with_suffix(".csi"),
+        }
+
     def _cleanup_output_artifacts(self) -> None:
         for value in self._output_artifacts_to_clear():
             path = Path(value)
@@ -1090,31 +1484,30 @@ class MultiprocessInferencePipeline:
             from unimeth.ioutils.writer.bam_finalize import normalize_bam_path
 
             final = normalize_bam_path(self.args.bam_out_dir or self.args.out_dir)
-            index_paths = {
-                Path(f"{final}.bai"),
-                Path(f"{final}.csi"),
-                final.with_suffix(".bai"),
-                final.with_suffix(".csi"),
-            }
-            for index_path in index_paths:
+            for index_path in self._bam_index_paths(final):
                 if index_path.exists() and index_path.is_file():
                     index_path.unlink()
 
     @staticmethod
-    def _stop_processes(processes, stop_event) -> None:
+    def _stop_processes(processes, stop_event, *, grace=_PROCESS_JOIN_SECONDS) -> None:
         stop_event.set()
-        deadline = time.monotonic() + _PROCESS_JOIN_SECONDS
-        for process in processes:
-            if process.pid is None:
-                continue
-            remaining = max(0.0, deadline - time.monotonic())
-            process.join(timeout=remaining)
-        for process in processes:
-            if process.pid is not None and process.is_alive():
-                process.terminate()
-        for process in processes:
-            if process.pid is not None:
-                process.join(timeout=5.0)
+
+        def join_until(children, seconds):
+            deadline = time.monotonic() + seconds
+            for child in children:
+                child.join(timeout=max(0.0, deadline - time.monotonic()))
+            return [child for child in children if child.is_alive()]
+
+        started = [process for process in processes if process.pid is not None]
+        remaining = join_until(started, grace)
+        for process in remaining:
+            process.terminate()
+        remaining = join_until(remaining, _FORCE_JOIN_SECONDS)
+        for process in remaining:
+            process.kill()
+        remaining = join_until(remaining, _FORCE_JOIN_SECONDS)
+        if remaining:
+            logger.warning("Pipeline processes still alive: %s", ", ".join(p.name for p in remaining))
 
     @staticmethod
     def _raise_on_dead_child(processes) -> None:
@@ -1137,6 +1530,13 @@ class MultiprocessInferencePipeline:
         if isinstance(message, (ReaderProgress, ReaderDone)):
             reader_stats.clear()
             reader_stats.update(message.stats)
+            if isinstance(message, ReaderDone) and message.registration_groups:
+                logger.debug(
+                    "Resume input registration: %s groups, %.1f records/group, %.3fs waiting",
+                    message.registration_groups,
+                    message.registered_records / message.registration_groups,
+                    message.registration_seconds,
+                )
         elif isinstance(message, FeatureWorkerDone):
             feature_done.append(message)
         elif isinstance(message, BatcherDone):
@@ -1145,10 +1545,11 @@ class MultiprocessInferencePipeline:
             gpu_done.append(message)
         return batcher_done
 
-    def run(self) -> WriterDone:
+    def run(self, prepare=None) -> WriterDone:
         self.validate_launch()
 
         import torch.multiprocessing as multiprocessing
+        from tqdm import tqdm
 
         devices = self._visible_devices()
         gpu_count = len(devices) if devices[0] is not None else 0
@@ -1184,14 +1585,17 @@ class MultiprocessInferencePipeline:
         )
 
         context = multiprocessing.get_context("spawn")
-        stop_event = context.Event()
+        stop_event = CancellationFlag(context)
         # Released by the coordinator only after every model consumer has exited.
-        batch_consumers_done = context.Event()
+        batch_consumers_done = context.Semaphore(0)
         status_queue = context.Queue()
         record_queue = context.Queue(maxsize=max(2, feature_workers * 2))
         feature_queue = context.Queue(maxsize=max(4, feature_workers * 2))
         model_queue = context.Queue(maxsize=max(2, model_workers * 2))
         prediction_queue = context.Queue(maxsize=max(2, model_workers * 2))
+        resume = getattr(self.args, "resume", False)
+        registration_ack = context.Semaphore(0) if resume else None
+        start_writing = None if resume else context.Semaphore(0)
 
         writer = context.Process(
             target=_writer_worker,
@@ -1205,6 +1609,9 @@ class MultiprocessInferencePipeline:
                 model_workers,
                 bam_write_threads,
                 bam_finalize_threads,
+                registration_ack,
+                start_writing,
+                "cuda-bf16" if gpu_count else "cpu-fp32",
             ),
         )
         gpu_processes = [
@@ -1236,6 +1643,7 @@ class MultiprocessInferencePipeline:
                 feature_workers,
                 model_workers,
                 batch_consumers_done,
+                prediction_queue if resume else None,
             ),
         )
         feature_processes = [
@@ -1253,26 +1661,56 @@ class MultiprocessInferencePipeline:
             )
             for worker_id in range(feature_workers)
         ]
-        reader = context.Process(
-            target=_reader_worker,
-            name="unimeth-bam-reader",
-            args=(
-                self.args,
-                record_queue,
-                status_queue,
-                stop_event,
-                feature_workers,
-                bam_read_threads,
-            ),
-        )
-        processes = [writer, *gpu_processes, batcher, *feature_processes, reader]
+        processes = [writer, *gpu_processes, batcher, *feature_processes]
 
         ready = set()
+        termination = _CoordinatorSignal(stop_event)
         try:
-            self._cleanup_output_artifacts()
-            writer.start()
+            termination.install()
+            termination.start(writer)
+            while True:
+                try:
+                    message = status_queue.get(timeout=_QUEUE_POLL_SECONDS)
+                except queue.Empty:
+                    self._raise_on_dead_child([writer])
+                    if writer.exitcode == 0:
+                        raise RuntimeError("writer exited before reporting its resume state")
+                    continue
+                if isinstance(message, PipelineFailure):
+                    raise MultiprocessInferenceError(message)
+                if isinstance(message, WriterFinalizing):
+                    logger.info("Resuming BAM finalization: %s", message.bam_path)
+                if isinstance(message, WriterDone):
+                    writer.join(timeout=_PROCESS_JOIN_SECONDS)
+                    self._raise_on_dead_child([writer])
+                    if writer.is_alive():
+                        raise RuntimeError("Output finalized, but the writer did not exit")
+                    logger.info("Output finalized: %s", message.bam_path)
+                    return message
+                if isinstance(message, WriterReady):
+                    break
+            resume_start = message if resume else None
+            if resume_start is not None:
+                logger.info(
+                    "Resume state: %s BAM records saved, %s pending input records",
+                    f"{resume_start.records:,}", f"{len(resume_start.pending_offsets):,}",
+                )
+            if prepare is not None:
+                prepare()
+            if start_writing is not None:
+                start_writing.release()
+            reader = context.Process(
+                target=_reader_worker,
+                name="unimeth-bam-reader",
+                args=(
+                    self.args, record_queue, status_queue, stop_event, feature_workers,
+                    bam_read_threads, resume_start, prediction_queue if resume else None,
+                    registration_ack,
+                ),
+            )
+            processes.append(reader)
             for process in gpu_processes:
-                process.start()
+                termination.start(process)
 
             while len(ready) < model_workers:
                 try:
@@ -1294,28 +1732,77 @@ class MultiprocessInferencePipeline:
                 if isinstance(message, GPUWorkerReady):
                     ready.add(message.worker_id)
 
-            batcher.start()
+            termination.start(batcher)
             for process in feature_processes:
-                process.start()
-            reader.start()
+                termination.start(process)
+            termination.start(reader)
 
             description = {
                 "bam": "Inference (BAM)",
                 "tsv": "Inference",
                 "both": "Inference (TSV+BAM)",
             }[self.output_format]
-            progress = tqdm(desc=description, unit=" record", dynamic_ncols=True)
+            saved_records = resume_start.records if resume_start is not None else 0
+            progress = tqdm(desc=description, unit=" record", dynamic_ncols=True, initial=saved_records)
             started = time.perf_counter()
             reader_stats = {"total_records": 0, "yielded_records": 0}
+            if resume_start is not None and resume_start.cursor is not None:
+                reader_stats.update(resume_start.cursor.stats)
             writer_done = None
             feature_done = []
             gpu_done = []
             batcher_done = None
-            inference_elapsed = None
             inference_logged = False
+            batcher_released = False
             normalization_warning = NormalizationWarningReporter()
+
+            def collect_status(message):
+                nonlocal batcher_done
+                if isinstance(message, PipelineFailure):
+                    raise MultiprocessInferenceError(message)
+                normalization_warning.handle(message)
+                collected = self._apply_status_message(
+                    message, reader_stats, feature_done, gpu_done,
+                )
+                if collected is not None:
+                    batcher_done = collected
+
+            def release_batcher_if_ready():
+                nonlocal batcher_released
+                if batcher_released or not all(process.exitcode == 0 for process in gpu_processes):
+                    return False
+                batch_consumers_done.release()
+                batcher_released = True
+                return True
+
+            def report_progress(sites):
+                elapsed = max(time.perf_counter() - started, 1e-9)
+                progress.set_postfix_str(
+                    f"{reader_stats['total_records']:,} scan, "
+                    f"{reader_stats['yielded_records']:,} pass, "
+                    f"{format_compact_count(sites)} sites, {sites / elapsed:,.0f} sites/s"
+                )
+
+            def log_inference_complete(message):
+                elapsed = time.perf_counter() - started
+                if resume:
+                    logger.info(
+                        "Inference complete: %s new records (%s total), %s batches, %s sites, %.1fs",
+                        message.records - saved_records, message.records,
+                        message.batches, message.sites, elapsed,
+                    )
+                else:
+                    logger.info(
+                        "Inference complete: %s records, %s batches, %s sites, %.1fs",
+                        message.records, message.batches, message.sites, elapsed,
+                    )
+
             try:
+                if resume_start is not None and reader_stats["total_records"]:
+                    report_progress(0)
                 while writer_done is None:
+                    if inference_logged and not batcher_released:
+                        release_batcher_if_ready()
                     try:
                         message = status_queue.get(timeout=_QUEUE_POLL_SECONDS)
                     except queue.Empty:
@@ -1325,100 +1812,60 @@ class MultiprocessInferencePipeline:
                                 "writer exited without reporting completion"
                             )
                         continue
-                    if isinstance(message, PipelineFailure):
-                        raise MultiprocessInferenceError(message)
-                    normalization_warning.handle(message)
-                    collected_batcher = self._apply_status_message(
-                        message,
-                        reader_stats,
-                        feature_done,
-                        gpu_done,
-                    )
-                    if collected_batcher is not None:
-                        batcher_done = collected_batcher
-                    if isinstance(message, WriterProgress):
-                        progress.update(max(0, message.records - int(progress.n)))
-                        elapsed = max(time.perf_counter() - started, 1e-9)
-                        progress.set_postfix_str(
-                            ", ".join(
-                                (
-                                    f"{reader_stats['total_records']:,} scan",
-                                    f"{reader_stats['yielded_records']:,} pass",
-                                    f"{format_compact_count(message.sites)} sites",
-                                    f"{message.sites / elapsed:,.0f} sites/s",
-                                )
-                            )
+                    collect_status(message)
+                    if isinstance(message, WriterCheckpoint):
+                        logger.info(
+                            "Resume checkpoint: %s BAM records saved, %s pending (%.2fs)",
+                            f"{message.records:,}", f"{message.pending_records:,}", message.elapsed,
                         )
+                    elif isinstance(message, WriterProgress):
+                        progress.update(max(0, message.records - int(progress.n)))
+                        report_progress(message.sites)
                     elif isinstance(message, WriterFinalizing):
                         progress.update(max(0, message.records - int(progress.n)))
                         progress.close()
-                        inference_elapsed = time.perf_counter() - started
-                        logger.info(
-                            "Inference complete: %s records, %s batches, "
-                            "%s sites, %.1fs",
-                            message.records,
-                            message.batches,
-                            message.sites,
-                            inference_elapsed,
-                        )
+                        log_inference_complete(message)
                         inference_logged = True
                         if message.bam_path is not None:
                             logger.info("Finalizing BAM output...")
                     elif isinstance(message, WriterDone):
                         writer_done = message
+                        if resume:
+                            logger.info("Output finalized: %s", message.bam_path)
             finally:
                 progress.close()
 
-            gpu_join_deadline = time.monotonic() + _PROCESS_JOIN_SECONDS
-            for process in gpu_processes:
-                process.join(
-                    timeout=max(0.0, gpu_join_deadline - time.monotonic())
-                )
-            self._raise_on_dead_child(gpu_processes)
-            alive_gpu_workers = [
-                process.name for process in gpu_processes if process.is_alive()
-            ]
-            if alive_gpu_workers:
-                raise RuntimeError(
-                    "model processes did not exit: "
-                    + ", ".join(alive_gpu_workers)
-                )
-            batch_consumers_done.set()
+            # A child may be flushing diagnostics. Drain status until it exits.
+            join_deadline = time.monotonic() + _PROCESS_JOIN_SECONDS
+            while any(process.is_alive() for process in processes):
+                self._raise_on_dead_child(processes)
+                if release_batcher_if_ready():
+                    join_deadline = time.monotonic() + _PROCESS_JOIN_SECONDS
+                remaining = join_deadline - time.monotonic()
+                if remaining <= 0:
+                    alive = [process.name for process in processes if process.is_alive()]
+                    raise RuntimeError(
+                        "Output files are finalized, but pipeline processes did not exit: "
+                        + ", ".join(alive)
+                    )
+                try:
+                    message = status_queue.get(timeout=min(_QUEUE_POLL_SECONDS, remaining))
+                except queue.Empty:
+                    continue
+                collect_status(message)
             for process in processes:
-                process.join(timeout=_PROCESS_JOIN_SECONDS)
+                process.join(timeout=0)
             self._raise_on_dead_child(processes)
-            alive = [process.name for process in processes if process.is_alive()]
-            if alive:
-                raise RuntimeError(
-                    "pipeline processes did not exit: " + ", ".join(alive)
-                )
 
             while True:
                 try:
                     message = status_queue.get_nowait()
                 except queue.Empty:
                     break
-                if isinstance(message, PipelineFailure):
-                    raise MultiprocessInferenceError(message)
-                normalization_warning.handle(message)
-                collected_batcher = self._apply_status_message(
-                    message,
-                    reader_stats,
-                    feature_done,
-                    gpu_done,
-                )
-                if collected_batcher is not None:
-                    batcher_done = collected_batcher
+                collect_status(message)
 
             if not inference_logged:
-                inference_elapsed = time.perf_counter() - started
-                logger.info(
-                    "Inference complete: %s records, %s batches, %s sites, %.1fs",
-                    writer_done.records,
-                    writer_done.batches,
-                    writer_done.sites,
-                    inference_elapsed,
-                )
+                log_inference_complete(writer_done)
             logger.debug(
                 "BAM records: total=%s, passed=%s",
                 reader_stats.get("total_records", 0),
@@ -1489,18 +1936,28 @@ class MultiprocessInferencePipeline:
                 logger.info("Final TSV: %s", writer_done.tsv_path)
             return writer_done
         except BaseException:
-            self._stop_processes(processes, stop_event)
+            termination.cleaning_up = True
+            if termination.received:
+                logger.info("Received SIGTERM. Stopping inference workers...")
+            self._stop_processes(
+                processes, stop_event,
+                grace=_TERMINATION_GRACE_SECONDS if termination.received else _PROCESS_JOIN_SECONDS,
+            )
             raise
         finally:
-            for value in (
-                record_queue,
-                feature_queue,
-                model_queue,
-                prediction_queue,
-                status_queue,
-            ):
-                try:
-                    value.close()
-                    value.join_thread()
-                except Exception:
-                    pass
+            termination.cleaning_up = True
+            try:
+                for value in (
+                    record_queue,
+                    feature_queue,
+                    model_queue,
+                    prediction_queue,
+                    status_queue,
+                ):
+                    try:
+                        value.close()
+                        value.join_thread()
+                    except Exception:
+                        pass
+            finally:
+                termination.restore()

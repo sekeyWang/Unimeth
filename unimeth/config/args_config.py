@@ -155,6 +155,8 @@ Model Types:
                            help='Process only the first N BAM records that pass filtering')
         parser.add_argument('--output_format', type=str, choices=['tsv', 'bam', 'both'],
                            default='bam', help='Output format: bam (default), tsv, or both (dual output for verification)')
+        parser.add_argument('--resume', action='store_true',
+                           help='Save or reuse checkpoints for BAM inference (requires a model checkpoint)')
         parser.add_argument('--tsv_out_dir', '--tsv_out', dest='tsv_out_dir', type=str, default=None,
                            help='TSV output path when --output_format both (defaults to --out_dir)')
         parser.add_argument('--gzip', action='store_true',
