@@ -116,7 +116,7 @@ def finalize_part_bams(
 
 
 def finalize_resume_bam(store, *, sort_and_index: bool, threads: int, check_active=None) -> None:
-    """Assemble, publish and index durably without consuming the input shards."""
+    """Finish a checkpoint BAM or assemble a legacy shard-based run."""
     import pysam
 
     from unimeth.inference.resume import ResumeError, file_stamp, sync_directory, sync_file
@@ -124,6 +124,7 @@ def finalize_resume_bam(store, *, sort_and_index: bool, threads: int, check_acti
     if store.state.phase == "inference":
         raise ResumeError("Cannot finalize BAM while inference is incomplete")
     output = store.output
+    live_output = store.state.output_prefix is not None
     index = Path(f"{output}.bai")
     list_path = store.directory / "parts.txt"
     assembled = store.directory / "assembled.bam"
@@ -161,10 +162,15 @@ def finalize_resume_bam(store, *, sort_and_index: bool, threads: int, check_acti
 
     if store.state.phase == "inference_done":
         verify_active()
+        if live_output:
+            store.restore_output()
         bam_tmp.unlink(missing_ok=True)
+        candidate = bam_tmp
         if sort_and_index:
             remove_sort_spills()
-            if len(store.parts) == 1:
+            if live_output:
+                source = output
+            elif len(store.parts) == 1:
                 source = store.parts[0]
             else:
                 if not matches(assembled, store.state.assembled):
@@ -177,14 +183,25 @@ def finalize_resume_bam(store, *, sort_and_index: bool, threads: int, check_acti
             pysam.sort(
                 "-@", str(threads), "-T", str(sort_prefix), "-o", str(bam_tmp), str(source),
             )
+        elif live_output:
+            candidate = output
         else:
             concatenate(bam_tmp)
-        check_bam(bam_tmp)
-        sync_file(bam_tmp)
+        check_bam(candidate)
+        sync_file(candidate)
+        verify_active()
+        if not live_output:
+            os.replace(candidate, output)
+            sync_directory(output.parent)
+            candidate = output
+        # For a live BAM, persist the sorted candidate before replacing the unsorted source.
+        store.save(replace(store.state, phase="bam_ready", bam=file_stamp(candidate)))
+
+    if live_output and store.state.phase == "bam_ready" and matches(bam_tmp, store.state.bam):
         verify_active()
         os.replace(bam_tmp, output)
         sync_directory(output.parent)
-        store.save(replace(store.state, phase="bam_ready", bam=file_stamp(output)))
+        sync_directory(store.directory)
 
     if not matches(output, store.state.bam):
         raise ResumeError(f"Final BAM is missing or changed: {output}")

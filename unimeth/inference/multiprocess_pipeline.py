@@ -13,6 +13,7 @@ import logging
 import os
 import queue
 import signal
+import sys
 import threading
 import time
 import traceback
@@ -946,6 +947,7 @@ def _stream_resumable_bam(
     deadline = None
     dirty = False
 
+    store.restore_output()
     with BamOffsetReader(args.bam_dir) as reader, AggregationBAMWriter(
         output_path=str(store.next_part),
         template_bam_path=args.bam_dir,
@@ -954,6 +956,10 @@ def _stream_resumable_bam(
         threads=bam_write_threads,
         pending_offsets=ledger.pending,
     ) as writer:
+        if store.state.output_prefix is not None and not store.state.output_prefix.end:
+            writer.close_output()
+            store.start_output()
+            writer.open_output(str(store.next_part))
         status_queue.put(WriterReady(
             store.state.cursor, store.state.pending_offsets, store.state.records,
         ))
@@ -1328,23 +1334,29 @@ def _locked_writer_worker_impl(
 
     pipeline = MultiprocessInferencePipeline(args, output_format)
     outputs = pipeline._final_output_paths()
+    artifacts = pipeline._output_artifact_paths(outputs)
     parent = parent_process()
     with contextlib.ExitStack() as locks:
         for path in sorted(set(outputs)):
             locks.enter_context(output_lock(path))
         if not getattr(args, "resume", False):
+            force = getattr(args, "force", False)
             for path in outputs:
                 sidecar = resume_dir_for(path)
                 if sidecar.exists() or sidecar.is_symlink():
                     raise ResumeError(
                         f"Resume state exists for {path}. Use --resume or choose a new output path."
                     )
+            pipeline._check_output_artifacts(artifacts, force=force)
             status_queue.put(WriterReady())
             if start_writing is not None:
                 while not start_writing.acquire(timeout=_QUEUE_POLL_SECONDS):
                     _check_writer_active(stop_event, parent)
                 _check_writer_active(stop_event, parent)
-            pipeline._cleanup_output_artifacts()
+                pipeline._check_output_artifacts(artifacts, force=force)
+            if force:
+                for path in artifacts:
+                    path.unlink(missing_ok=True)
             return _writer_worker_impl(
                 args, output_format, prediction_queue, status_queue, stop_event,
                 model_workers, bam_write_threads, bam_finalize_threads,
@@ -1357,7 +1369,7 @@ def _locked_writer_worker_impl(
         sort_bam = should_sort_and_index_bam(args)
         store = ResumeDirectory(
             bam_final, task_identity(args, sort_bam, prediction_precision),
-            (*pipeline._output_artifacts_to_clear(), *pipeline._bam_index_paths(bam_final)),
+            artifacts[1:], live_output=True,
         )
         batches = sites = 0
         if store.state.phase == "inference":
@@ -1386,6 +1398,8 @@ class MultiprocessInferencePipeline:
         if output_format not in ("bam", "tsv", "both"):
             raise ValueError(f"unsupported output format: {output_format}")
         if getattr(args, "resume", False):
+            if getattr(args, "force", False):
+                raise ValueError("--force cannot be combined with --resume")
             if output_format != "bam":
                 raise ValueError("--resume requires --output_format bam")
             if not getattr(args, "model_dir", None):
@@ -1432,24 +1446,6 @@ class MultiprocessInferencePipeline:
                 "once; UniMeth will use all GPUs visible in CUDA_VISIBLE_DEVICES."
             )
 
-    def _output_artifacts_to_clear(self) -> tuple[str, ...]:
-        paths = []
-        if self.output_format in ("bam", "both"):
-            from unimeth.ioutils.writer.bam_finalize import (
-                bam_sorting_path,
-                normalize_bam_path,
-            )
-
-            final = str(normalize_bam_path(self.args.bam_out_dir or self.args.out_dir))
-            paths.append(final)
-            paths.append(str(bam_sorting_path(final)))
-        if self.output_format in ("tsv", "both"):
-            final = str(self.args.tsv_out_dir or self.args.out_dir)
-            if getattr(self.args, "gzip", False) and not final.endswith(".gz"):
-                final = f"{final}.gz"
-            paths.append(final)
-        return tuple(paths)
-
     def _final_output_paths(self) -> tuple[Path, ...]:
         from unimeth.ioutils.writer.bam_finalize import normalize_bam_path
 
@@ -1475,18 +1471,29 @@ class MultiprocessInferencePipeline:
             final.with_suffix(".bai"), final.with_suffix(".csi"),
         }
 
-    def _cleanup_output_artifacts(self) -> None:
-        for value in self._output_artifacts_to_clear():
-            path = Path(value)
-            if path.exists() and path.is_file():
-                path.unlink()
-        if self.output_format in ("bam", "both"):
-            from unimeth.ioutils.writer.bam_finalize import normalize_bam_path
+    def _output_artifact_paths(self, outputs: tuple[Path, ...]) -> tuple[Path, ...]:
+        if self.output_format == "tsv":
+            return outputs
 
-            final = normalize_bam_path(self.args.bam_out_dir or self.args.out_dir)
-            for index_path in self._bam_index_paths(final):
-                if index_path.exists() and index_path.is_file():
-                    index_path.unlink()
+        from unimeth.ioutils.writer.bam_finalize import bam_sorting_path
+
+        bam = outputs[0]
+        return (*outputs, bam_sorting_path(bam), *sorted(self._bam_index_paths(bam)))
+
+    def _check_output_artifacts(self, artifacts: tuple[Path, ...], *, force: bool) -> None:
+        from unimeth.inference.resume import ResumeError
+
+        if Path(self.args.bam_dir).resolve() in artifacts:
+            raise ResumeError(f"Cannot overwrite the input BAM: {self.args.bam_dir}")
+        for path in artifacts:
+            if not (path.exists() or path.is_symlink()):
+                continue
+            if path.is_symlink() or not path.is_file():
+                raise ResumeError(f"Output path must be a regular file: {path}")
+            if not force:
+                raise ResumeError(
+                    f"Output already exists: {path}. Use --force to overwrite or choose a new output path."
+                )
 
     @staticmethod
     def _stop_processes(processes, stop_event, *, grace=_PROCESS_JOIN_SECONDS) -> None:
@@ -1550,6 +1557,8 @@ class MultiprocessInferencePipeline:
 
         import torch.multiprocessing as multiprocessing
         from tqdm import tqdm
+
+        from unimeth.inference.resume import remove_completed_resume_directory
 
         devices = self._visible_devices()
         gpu_count = len(devices) if devices[0] is not None else 0
@@ -1665,6 +1674,7 @@ class MultiprocessInferencePipeline:
 
         ready = set()
         termination = _CoordinatorSignal(stop_event)
+        completed_resume_output = None
         try:
             termination.install()
             termination.start(writer)
@@ -1686,6 +1696,8 @@ class MultiprocessInferencePipeline:
                     if writer.is_alive():
                         raise RuntimeError("Output finalized, but the writer did not exit")
                     logger.info("Output finalized: %s", message.bam_path)
+                    if resume:
+                        completed_resume_output = message.bam_path
                     return message
                 if isinstance(message, WriterReady):
                     break
@@ -1775,8 +1787,9 @@ class MultiprocessInferencePipeline:
                 batcher_released = True
                 return True
 
-            def report_progress(sites):
+            def report_progress(records, sites):
                 elapsed = max(time.perf_counter() - started, 1e-9)
+                progress.update(max(0, records - int(progress.n)))
                 progress.set_postfix_str(
                     f"{reader_stats['total_records']:,} scan, "
                     f"{reader_stats['yielded_records']:,} pass, "
@@ -1799,7 +1812,7 @@ class MultiprocessInferencePipeline:
 
             try:
                 if resume_start is not None and reader_stats["total_records"]:
-                    report_progress(0)
+                    report_progress(saved_records, 0)
                 while writer_done is None:
                     if inference_logged and not batcher_released:
                         release_batcher_if_ready()
@@ -1814,13 +1827,13 @@ class MultiprocessInferencePipeline:
                         continue
                     collect_status(message)
                     if isinstance(message, WriterCheckpoint):
-                        logger.info(
-                            "Resume checkpoint: %s BAM records saved, %s pending (%.2fs)",
-                            f"{message.records:,}", f"{message.pending_records:,}", message.elapsed,
-                        )
+                        with tqdm.external_write_mode(file=sys.stderr):
+                            logger.info(
+                                "Resume checkpoint: %s BAM records saved, %s pending (%.2fs)",
+                                f"{message.records:,}", f"{message.pending_records:,}", message.elapsed,
+                            )
                     elif isinstance(message, WriterProgress):
-                        progress.update(max(0, message.records - int(progress.n)))
-                        report_progress(message.sites)
+                        report_progress(message.records, message.sites)
                     elif isinstance(message, WriterFinalizing):
                         progress.update(max(0, message.records - int(progress.n)))
                         progress.close()
@@ -1934,9 +1947,12 @@ class MultiprocessInferencePipeline:
                 logger.info("Final BAM: %s", writer_done.bam_path)
             if writer_done.tsv_path is not None:
                 logger.info("Final TSV: %s", writer_done.tsv_path)
+            if resume:
+                completed_resume_output = writer_done.bam_path
             return writer_done
         except BaseException:
             termination.cleaning_up = True
+            completed_resume_output = None
             if termination.received:
                 logger.info("Received SIGTERM. Stopping inference workers...")
             self._stop_processes(
@@ -1959,5 +1975,7 @@ class MultiprocessInferencePipeline:
                         value.join_thread()
                     except Exception:
                         pass
+                if completed_resume_output is not None:
+                    remove_completed_resume_directory(Path(completed_resume_output))
             finally:
                 termination.restore()

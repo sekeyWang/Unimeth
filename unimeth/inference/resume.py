@@ -5,16 +5,21 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
+import shutil
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 
-_SCHEMA_VERSION = 1
+logger = logging.getLogger(__name__)
+_SHARD_SCHEMA_VERSION = 1
+_LIVE_SCHEMA_VERSION = 2
 _PHASES = ("inference", "inference_done", "bam_ready", "complete")
 _PART_PATTERN = re.compile(r"part-\d+\.bam")
+_BGZF_EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
 CHECKPOINT_SECONDS = 300
 REGISTRATION_RECORDS = 64
 REGISTRATION_BYTES = 4 * 1024 * 1024
@@ -81,6 +86,27 @@ def sync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def remove_completed_resume_directory(output: Path) -> None:
+    """Remove the resume manifest after the coordinator finishes successfully."""
+    directory = resume_dir_for(output)
+    manifest = directory / "manifest.json"
+    try:
+        with output_lock(output):
+            if directory.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+                return
+            with manifest.open(encoding="utf-8") as handle:
+                if json.load(handle)["state"]["phase"] != "complete":
+                    return
+            if any(path != manifest for path in directory.iterdir()):
+                logger.warning("Resume directory contains extra files and was kept: %s", directory)
+                return
+            manifest.unlink()
+            directory.rmdir()
+            sync_directory(directory.parent)
+    except (OSError, ResumeError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Could not remove completed resume directory %s: %s", directory, exc)
+
+
 def file_stamp(path: Path) -> dict[str, int]:
     if not path.is_file():
         raise FileNotFoundError(path)
@@ -142,6 +168,19 @@ class ReaderCursor:
 
 
 @dataclass(frozen=True)
+class BamPrefix:
+    # The EOF block can be overwritten by an append before its manifest commits.
+    end: int = 0
+    tail_sha256: str = ""
+
+    @classmethod
+    def from_file(cls, handle, end: int) -> BamPrefix:
+        tail_size = min(end, 65536)
+        handle.seek(end - tail_size)
+        return cls(end, hashlib.sha256(handle.read(tail_size)).hexdigest())
+
+
+@dataclass(frozen=True)
 class ResumeState:
     cursor: ReaderCursor = field(default_factory=ReaderCursor)
     pending_offsets: tuple[int, ...] = ()
@@ -151,6 +190,7 @@ class ResumeState:
     bam: dict[str, int] | None = None
     index: dict[str, int] | None = None
     assembled: dict[str, int] | None = None
+    output_prefix: BamPrefix | None = None
 
 
 class ResumeLedger:
@@ -192,7 +232,7 @@ class ResumeLedger:
 class ResumeDirectory:
     """Read and publish immutable progress under the caller's output lock."""
 
-    def __init__(self, output: Path, identity: dict, other_outputs=()):
+    def __init__(self, output: Path, identity: dict, other_outputs=(), *, live_output=False):
         self.output = output
         self.identity = identity
         self.directory = resume_dir_for(output)
@@ -217,14 +257,15 @@ class ResumeDirectory:
                     )
             self.directory.mkdir(parents=True, exist_ok=True)
             sync_directory(self.directory.parent)
-            self.save(ResumeState())
+            self.save(ResumeState(output_prefix=BamPrefix() if live_output else None))
         self._check_parts_and_remove_orphans()
 
     def _load(self) -> ResumeState:
         try:
             with self.manifest.open(encoding="utf-8") as handle:
                 data = json.load(handle)
-            if data["schema_version"] != _SCHEMA_VERSION:
+            version = data["schema_version"]
+            if version not in (_SHARD_SCHEMA_VERSION, _LIVE_SCHEMA_VERSION):
                 raise ResumeError(f"Unsupported resume manifest version: {self.manifest}")
             stored_identity = data["identity"]
             if "signals" in stored_identity:
@@ -253,9 +294,18 @@ class ResumeDirectory:
             fields["cursor"] = ReaderCursor(**fields["cursor"])
             fields["parts"] = tuple(fields["parts"])
             fields["pending_offsets"] = tuple(fields["pending_offsets"])
+            if version == _LIVE_SCHEMA_VERSION:
+                fields["output_prefix"] = BamPrefix(**fields["output_prefix"])
             state = ResumeState(**fields)
+            prefix = state.output_prefix
             if (
                 state.phase not in _PHASES
+                or (version == _SHARD_SCHEMA_VERSION and prefix is not None)
+                or (prefix is not None and (
+                    state.parts or type(prefix.end) is not int or prefix.end < 0
+                    or (prefix.end == 0 and (prefix.tail_sha256 or state.records))
+                    or (prefix.end > 0 and not re.fullmatch(r"[0-9a-f]{64}", prefix.tail_sha256))
+                ))
                 or type(state.records) is not int or state.records < 0
                 or type(state.cursor.input_complete) is not bool
                 or (state.cursor.next_offset is not None
@@ -269,7 +319,8 @@ class ResumeDirectory:
                 or state.records + len(state.pending_offsets)
                 > state.cursor.stats.get("yielded_records", 0)
                 or (state.phase != "inference"
-                    and (state.pending_offsets or not state.cursor.input_complete or not state.parts))
+                    and (state.pending_offsets or not state.cursor.input_complete
+                         or not (state.parts or (prefix is not None and prefix.end))))
                 or (state.phase in ("bam_ready", "complete") and state.bam is None)
                 or (state.phase == "complete"
                     and bool(self.identity.get("sort_bam")) != (state.index is not None))
@@ -304,10 +355,15 @@ class ResumeDirectory:
                 path.unlink()
 
     def save(self, state: ResumeState) -> None:
+        fields = asdict(state)
+        version = _LIVE_SCHEMA_VERSION
+        if state.output_prefix is None:
+            fields.pop("output_prefix")
+            version = _SHARD_SCHEMA_VERSION
         payload = {
-            "schema_version": _SCHEMA_VERSION,
+            "schema_version": version,
             "identity": self.identity,
-            "state": asdict(state),
+            "state": fields,
         }
         self.temporary_manifest.unlink(missing_ok=True)
         with self.temporary_manifest.open("x", encoding="utf-8") as handle:
@@ -318,16 +374,104 @@ class ResumeDirectory:
         sync_directory(self.directory)
         self.state = state
 
+    def start_output(self) -> None:
+        """Publish the initial header-only BAM closed by the writer."""
+        with self.next_part.open("r+b") as handle:
+            end = handle.seek(0, os.SEEK_END) - len(_BGZF_EOF)
+            if end <= 0:
+                raise ResumeError(f"Incomplete BAM header: {self.next_part}")
+            handle.seek(end)
+            if handle.read() != _BGZF_EOF:
+                raise ResumeError(f"Missing BAM EOF marker: {self.next_part}")
+            prefix = BamPrefix.from_file(handle, end)
+            os.fsync(handle.fileno())
+        os.replace(self.next_part, self.output)
+        sync_directory(self.output.parent)
+        self.save(replace(self.state, output_prefix=prefix))
+
+    def restore_output(self) -> None:
+        """Discard bytes written beyond the last committed BAM prefix."""
+        prefix = self.state.output_prefix
+        if prefix is None or not prefix.end:
+            return
+        if self.output.is_symlink() or not self.output.is_file():
+            raise ResumeError(f"Checkpoint BAM is missing or changed: {self.output}")
+        with self.output.open("r+b") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            if size < prefix.end or BamPrefix.from_file(handle, prefix.end) != prefix:
+                raise ResumeError(f"Checkpoint BAM is missing or changed: {self.output}")
+            if size == prefix.end + len(_BGZF_EOF):
+                handle.seek(prefix.end)
+                if handle.read(len(_BGZF_EOF)) == _BGZF_EOF:
+                    return
+            handle.seek(prefix.end)
+            handle.write(_BGZF_EOF)
+            handle.truncate()
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def _append_part(self, part: Path, prefix: BamPrefix) -> BamPrefix:
+        import pysam
+
+        try:
+            with pysam.AlignmentFile(str(part), "rb", check_sq=False) as bam:
+                # HTSlib flushes its BAM header to a BGZF boundary when writing.
+                start, within_block = divmod(bam.tell(), 1 << 16)
+        except (OSError, ValueError) as exc:
+            raise ResumeError(f"Cannot read BAM shard {part}: {exc}") from exc
+        if within_block:
+            raise ResumeError(f"BAM shard header does not end on a BGZF block boundary: {part}")
+
+        output_error = f"Checkpoint BAM is missing or changed: {self.output}"
+        with part.open("rb") as source:
+            source_end = source.seek(0, os.SEEK_END) - len(_BGZF_EOF)
+            if not 0 < start < source_end:
+                raise ResumeError(f"BAM shard contains no record data: {part}")
+            source.seek(source_end)
+            if source.read(len(_BGZF_EOF)) != _BGZF_EOF:
+                raise ResumeError(f"BAM shard is missing its BGZF EOF marker: {part}")
+            source.seek(start)
+
+            if self.output.is_symlink() or not self.output.is_file():
+                raise ResumeError(output_error)
+            with self.output.open("r+b") as target:
+                size = target.seek(0, os.SEEK_END)
+                if size != prefix.end + len(_BGZF_EOF) or BamPrefix.from_file(target, prefix.end) != prefix:
+                    raise ResumeError(output_error)
+                target.seek(prefix.end)
+                if target.read(len(_BGZF_EOF)) != _BGZF_EOF:
+                    raise ResumeError(output_error)
+
+                target.seek(prefix.end)
+                # Copy compressed records and the new EOF, replacing the old EOF.
+                shutil.copyfileobj(source, target, length=1024 * 1024)
+                end = target.tell() - len(_BGZF_EOF)
+                if end - prefix.end != source_end - start:
+                    raise ResumeError(f"Incomplete append from BAM shard: {part}")
+                target.truncate()
+                target.flush()
+                os.fsync(target.fileno())
+                return BamPrefix.from_file(target, end)
+
     def commit_part(self, ledger: ResumeLedger, records: int, *, finished=False) -> None:
         if finished:
             ledger.require_finished()
         part = self.next_part
-        sync_file(part)
+        prefix = self.state.output_prefix
+        parts = self.state.parts
+        if prefix is None:
+            sync_file(part)
+            parts = (*parts, file_stamp(part))
+        elif records:
+            prefix = self._append_part(part, prefix)
         self.save(replace(
             self.state,
             cursor=ledger.cursor,
             pending_offsets=tuple(sorted(ledger.pending)),
-            parts=(*self.state.parts, file_stamp(part)),
+            parts=parts,
+            output_prefix=prefix,
             records=self.state.records + records,
             phase="inference_done" if finished else "inference",
         ))
+        if prefix is not None:
+            part.unlink()
