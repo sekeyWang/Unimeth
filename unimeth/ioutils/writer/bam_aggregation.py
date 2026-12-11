@@ -12,12 +12,13 @@ import logging
 from array import array
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, List, Any
+from typing import TYPE_CHECKING, Dict, List, Any
 
 
 import pysam
 import numpy as np
-import torch
+if TYPE_CHECKING:
+    import torch
 
 from unimeth.config import tokenizer, methy_types
 from unimeth.utils.bam_tags import get_MM_ML
@@ -77,6 +78,8 @@ class AggregationBAMWriter:
         record_reader,
         keep_mv: bool = False,
         threads: int = 1,
+        *,
+        pending_offsets: set[int] | None = None,
     ):
         if record_reader is None:
             raise ValueError("record_reader is required")
@@ -84,16 +87,20 @@ class AggregationBAMWriter:
         self.record_reader = record_reader
         self.keep_mv = keep_mv
         self.threads = max(1, int(threads or 1))
-        
-        # Initialize output BAM with template header
-        template = pysam.AlignmentFile(template_bam_path, "rb")
-        self.output_bam = pysam.AlignmentFile(
-            output_path,
-            "wb",
-            header=template.header,
-            threads=self.threads,
-        )
-        template.close()
+        self.pending_offsets = pending_offsets
+        template = pysam.AlignmentFile(template_bam_path, "rb", check_sq=False)
+        try:
+            self.header = template.header
+        finally:
+            template.close()
+        if pending_offsets is not None:
+            self.header = self.header.to_dict()
+            hd = self.header.setdefault("HD", {"VN": "1.6"})
+            hd["SO"] = "unsorted"
+            hd.pop("GO", None)
+            hd.pop("SS", None)
+        self.output_bam = None
+        self.open_output(output_path)
         
         # Buffer state: OrderedDict maintains insertion order
         self.buffer: Dict[Any, ReadBuffer] = OrderedDict()
@@ -107,11 +114,25 @@ class AggregationBAMWriter:
         }
         # Token to methylation type mapping
         self.token_to_type = {tokenizer[t]: t for t in methy_types}
+
+    def open_output(self, output_path: str) -> None:
+        if self.output_bam is not None:
+            raise RuntimeError("Close the current BAM shard before opening another")
+        self.output_path = output_path
+        self.output_bam = pysam.AlignmentFile(
+            output_path, "wb", header=self.header, threads=self.threads,
+        )
+
+    def close_output(self) -> None:
+        """Close the current BAM file while retaining all buffered patches."""
+        if self.output_bam is not None:
+            handle, self.output_bam = self.output_bam, None
+            handle.close()
     
     def write_batch(
         self,
-        preds: torch.Tensor,
-        methy: torch.Tensor,
+        preds: "torch.Tensor | np.ndarray",
+        methy: "torch.Tensor | np.ndarray",
         read_ids: List[str],
         chrs: List[str] | None,
         strands: List[str] | None,
@@ -136,8 +157,9 @@ class AggregationBAMWriter:
             Number of sites processed
         """
         # Move to CPU for processing
-        preds_np = preds.cpu().numpy()
-        methy_np = methy.cpu().numpy()
+        preds_np = preds if isinstance(preds, np.ndarray) else preds.cpu().numpy()
+        methy_np = methy if isinstance(methy, np.ndarray) else methy.cpu().numpy()
+        pending_offsets = self.pending_offsets
         
         # Flatten the per-read structure
         idx = 0
@@ -158,6 +180,13 @@ class AggregationBAMWriter:
 
             buf = self.buffer[buffer_key]
             p_idx = patch_idx[i] if isinstance(patch_idx[i], int) else patch_idx[i][0]
+            if pending_offsets is not None and (
+                buffer_key not in pending_offsets
+                or buf.expected != total_patches[i]
+                or not 0 <= p_idx < buf.expected
+                or p_idx in buf.received
+            ):
+                raise RuntimeError(f"Invalid or duplicate patch {p_idx} for BAM offset {buffer_key}")
 
             if num_sites == 0:
                 # Empty patch: mark as received so it counts toward completeness
@@ -185,6 +214,8 @@ class AggregationBAMWriter:
             if buf.is_complete:
                 self._flush_complete_read(buffer_key)
         
+        if pending_offsets is not None and (idx != len(preds_np) or idx != len(methy_np)):
+            raise RuntimeError("BAM prediction values do not match patch positions")
         return sites_processed
     
     def _flush_complete_read(self, record_key):
@@ -196,6 +227,8 @@ class AggregationBAMWriter:
 
         # Generate MM/ML and write
         self._write_read_to_bam(buf)
+        if self.pending_offsets is not None:
+            self.pending_offsets.remove(record_key)
         self.stats['reads_completed'] += 1
 
     def _extract_positions_scores(
@@ -245,6 +278,10 @@ class AggregationBAMWriter:
         try:
             bam_read = self.record_reader.get_record(output_record_key)
         except (KeyError, OSError, ValueError) as exc:
+            if self.pending_offsets is not None:
+                raise RuntimeError(
+                    f"BAM record {output_record_key} could not be loaded"
+                ) from exc
             logger.warning("BAM record %s could not be loaded: %s", output_record_key, exc)
             return
         
@@ -295,6 +332,14 @@ class AggregationBAMWriter:
     
     def close(self):
         """Close writer and flush remaining reads."""
+        if self.pending_offsets is not None:
+            try:
+                self.close_output()
+            finally:
+                self.record_reader.close()
+            if self.buffer:
+                raise RuntimeError("Incomplete BAM records at end of resumable inference")
+            return
         logger.info(f"Closing BAM writer, flushing {len(self.buffer)} remaining reads")
         
         # Preserve partial records at a normal end while reporting them clearly.
@@ -325,8 +370,10 @@ class AggregationBAMWriter:
             )
         
         self.buffer.clear()
-        self.output_bam.close()
-        self.record_reader.close()
+        try:
+            self.close_output()
+        finally:
+            self.record_reader.close()
         
         # Log statistics
         logger.info(
@@ -353,8 +400,10 @@ class AggregationBAMWriter:
             self.stats['reads_discarded_on_error'] += buffered_reads
 
         self.buffer.clear()
-        self.output_bam.close()
-        self.record_reader.close()
+        try:
+            self.close_output()
+        finally:
+            self.record_reader.close()
     
     def __enter__(self):
         return self
