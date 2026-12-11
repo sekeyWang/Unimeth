@@ -174,6 +174,10 @@ class BamStreamReader:
         chromosome_filter: str = "|",
         threads: int = 1,
         limit: int | None = None,
+        *,
+        track_cursor: bool = False,
+        start_offset: int | None = None,
+        initial_stats: dict[str, int] | None = None,
     ):
         if bam_mode not in ("auto", "aligned", "unaligned"):
             raise ValueError(f"unsupported BAM mode: {bam_mode}")
@@ -195,6 +199,10 @@ class BamStreamReader:
         )
         self.threads = max(1, int(threads or 1))
         self.limit = limit
+        self.track_cursor = track_cursor
+        self.start_offset = start_offset
+        self.initial_stats = initial_stats or {}
+        self.next_offset = start_offset
 
         self.bam_mode: ResolvedBamMode | None = None
         self.mode_was_auto_detected = False
@@ -229,7 +237,7 @@ class BamStreamReader:
         return None
 
     def __iter__(self) -> Iterator[BamStreamItem]:
-        self.stats = BamStreamStats()
+        self.stats = BamStreamStats(**self.initial_stats)
         with pysam.AlignmentFile(
             self.bam_path,
             "rb",
@@ -240,6 +248,8 @@ class BamStreamReader:
                 self.requested_bam_mode,
                 bam_file,
             )
+            if self.start_offset is not None:
+                bam_file.seek(self.start_offset)
 
             while True:
                 if (
@@ -270,7 +280,11 @@ class BamStreamReader:
                     bam_record=bam_record,
                 )
                 self.stats.yielded_records += 1
+                if self.track_cursor:
+                    self.next_offset = bam_file.tell()
                 yield item
+            if self.track_cursor:
+                self.next_offset = bam_file.tell()
 
 
 class BamOffsetReader:

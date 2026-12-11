@@ -217,17 +217,23 @@ class Slow5Reader:
         if self._read_id_set and read_id not in self._read_id_set:
             return None
 
+        lookup_error = None
         for kwargs in ({"aux": "all", "pA": False}, {"aux": "all"}, {}):
             try:
                 return self._slow5.get_read(str(read_id), **kwargs)
             except TypeError:
                 continue
-            except Exception:
+            except KeyError:
+                break
+            except Exception as exc:
+                lookup_error = exc
                 break
 
         for record in self._slow5.seq_reads():
             if _record_read_id(record) == str(read_id):
                 return record
+        if lookup_error is not None:
+            raise lookup_error
         return None
 
     def close(self):
