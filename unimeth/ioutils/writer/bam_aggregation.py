@@ -79,7 +79,6 @@ class AggregationBAMWriter:
         keep_mv: bool = False,
         threads: int = 1,
         *,
-        mark_unsorted: bool = False,
         pending_offsets: set[int] | None = None,
     ):
         if record_reader is None:
@@ -91,15 +90,13 @@ class AggregationBAMWriter:
         self.pending_offsets = pending_offsets
         template = pysam.AlignmentFile(template_bam_path, "rb", check_sq=False)
         try:
-            self.header = template.header
+            self.header = template.header.to_dict()
         finally:
             template.close()
-        if pending_offsets is not None or mark_unsorted:
-            self.header = self.header.to_dict()
-            hd = self.header.setdefault("HD", {"VN": "1.6"})
-            hd["SO"] = "unsorted"
-            hd.pop("GO", None)
-            hd.pop("SS", None)
+        hd = self.header.setdefault("HD", {"VN": "1.6"})
+        hd["SO"] = "unsorted"
+        hd.pop("GO", None)
+        hd.pop("SS", None)
         self.output_bam = None
         self.open_output(output_path)
         

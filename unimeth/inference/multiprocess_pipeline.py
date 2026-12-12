@@ -1068,7 +1068,6 @@ def _writer_worker_impl(
     failed = True
     try:
         if bam_work is not None:
-            aligned_bam = _is_aligned_bam(args)
             sort_bam = should_sort_and_index_bam(args)
             Path(bam_work).parent.mkdir(parents=True, exist_ok=True)
             bam_writer = stack.enter_context(
@@ -1081,7 +1080,6 @@ def _writer_worker_impl(
                     ),
                     keep_mv=getattr(args, "keep_mv", False),
                     threads=bam_write_threads,
-                    mark_unsorted=aligned_bam and not sort_bam,
                 )
             )
         if tsv_work is not None:
