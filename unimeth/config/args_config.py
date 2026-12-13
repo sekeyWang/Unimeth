@@ -40,6 +40,15 @@ def _parse_positive_int(value: str) -> int:
     return parsed
 
 
+class _InferenceArgumentParser(argparse.ArgumentParser):
+    """Resolve inference defaults before merging the shared training configuration."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        parsed, remaining = super().parse_known_args(args, namespace)
+        if parsed.max_bin_length is None:
+            parsed.max_bin_length = parsed.batch_size
+        return parsed, remaining
+
 
 def create_argument_parser(mode: str) -> argparse.ArgumentParser:
     """
@@ -91,7 +100,8 @@ Model Types:
         ''',
     }
     
-    parser = argparse.ArgumentParser(
+    parser_cls = _InferenceArgumentParser if mode == 'inference' else argparse.ArgumentParser
+    parser = parser_cls(
         description=descriptions.get(mode, f'UniMeth {mode} mode'),
         epilog=epilogs.get(mode),
         formatter_class=argparse.RawDescriptionHelpFormatter
@@ -107,8 +117,13 @@ Model Types:
                             help='Path to SLOW5/BLOW5 file or directory containing raw signal files')
     parser.add_argument('--chr', type=str, default='|', 
                         help='Chromosome filter: "|"=all, "|Chr1,Chr2"=include only, "Chr1,Chr2|"=exclude')
-    parser.add_argument('--max_bin_length', type=int, default=512,
-                        help='Max sequences per bin before yielding (default: 512). Smaller values reduce GPU idle wait at the cost of more padding.')
+    if mode == 'inference':
+        parser.add_argument('--max_bin_length', type=int,
+                            help='Max sequences per bin before yielding (default: same as --batch_size).')
+    else:
+        parser.add_argument('--max_bin_length', type=int, default=512,
+                            help='Max sequences per bin before yielding (default: 512). '
+                                 'Smaller values reduce GPU idle wait at the cost of more padding.')
     parser.add_argument('--use_binning', type=int, default=1,
                         help='Enable length-based binning for DataLoader (1=yes, 0=no). Disabling reduces latency but may increase padding.')
     
