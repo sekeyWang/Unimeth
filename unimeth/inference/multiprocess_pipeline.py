@@ -18,6 +18,7 @@ import threading
 import time
 import traceback
 from dataclasses import asdict, dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -365,6 +366,7 @@ _MODEL_TENSOR_NAMES = (
     "decoder_input_ids",
     "signal_pos",
 )
+_GPU_TENSOR_NAMES = _MODEL_TENSOR_NAMES + ("batch_indices", "pos_indices")
 _BAM_UNUSED_BATCH_FIELDS = (
     "chr",
     "strand",
@@ -423,6 +425,21 @@ def _configure_batcher_torch_threads(torch_module) -> None:
     torch_module.set_num_interop_threads(1)
 
 
+def _prepare_prediction_indices(batch: dict[str, Any]) -> None:
+    """Flatten sites in writer order after the batch reaches the model worker."""
+    import numpy as np
+    import torch
+
+    patch_pos = batch["patch_pos"]
+    site_counts = [len(positions) for positions in patch_pos]
+    batch_indices = np.repeat(np.arange(len(patch_pos), dtype=np.int64), site_counts)
+    pos_indices = np.fromiter(
+        chain.from_iterable(patch_pos), dtype=np.int64, count=sum(site_counts),
+    )
+    batch["batch_indices"] = torch.from_numpy(batch_indices)
+    batch["pos_indices"] = torch.from_numpy(pos_indices)
+
+
 def _prefetch_model_batches(
     model_queue,
     prefetch_queue,
@@ -436,7 +453,8 @@ def _prefetch_model_batches(
         while True:
             message = _get_bounded(model_queue, stop_event)
             if isinstance(message, ModelBatch):
-                for name in _MODEL_TENSOR_NAMES:
+                _prepare_prediction_indices(message.batch)
+                for name in _GPU_TENSOR_NAMES:
                     message.batch[name] = message.batch[name].pin_memory()
             _put_bounded(prefetch_queue, message, stop_event)
             if isinstance(message, ModelStreamEnd):
@@ -759,35 +777,21 @@ def _batcher_worker_impl(
 def _extract_predictions(
     decoder_input_ids,
     logits,
-    patch_pos,
-    unmethylated_idx: int,
-    methylated_idx: int,
+    batch_indices,
+    pos_indices,
+    label_indices,
 ):
-    """Extract site probabilities without depending on an engine instance."""
+    """Extract site probabilities using index tensors on the same device as logits."""
     import torch
 
-    device = logits.device
-    site_counts = [len(positions) for positions in patch_pos]
-    total_sites = sum(site_counts)
-    if total_sites == 0:
+    if pos_indices.numel() == 0:
         return (
-            torch.tensor([], device=device),
-            torch.tensor([], device=device, dtype=torch.long),
+            torch.empty(0, device=logits.device, dtype=torch.float32),
+            torch.empty(0, device=logits.device, dtype=torch.long),
         )
 
-    batch_indices = torch.arange(
-        logits.shape[0],
-        device=device,
-    ).repeat_interleave(torch.as_tensor(site_counts, device=device))
-    pos_indices = torch.cat(
-        [
-            torch.as_tensor(positions, device=device)
-            for positions in patch_pos
-            if len(positions) > 0
-        ]
-    )
     selected_logits = logits[batch_indices, pos_indices]
-    relevant_logits = selected_logits[:, [unmethylated_idx, methylated_idx]]
+    relevant_logits = selected_logits.index_select(-1, label_indices)
     preds = torch.softmax(relevant_logits, dim=-1)[:, 1]
     methy = decoder_input_ids[batch_indices, pos_indices]
     return preds, methy
@@ -821,6 +825,9 @@ def _gpu_worker_impl(
         attention_backend="sdpa",
     )
     model.eval()
+    label_indices = torch.tensor(
+        [tokenizer["-"], tokenizer["+"]], dtype=torch.long, device=device,
+    )
     status_queue.put(GPUWorkerReady(worker_id, str(device)))
 
     batches = 0
@@ -855,10 +862,11 @@ def _gpu_worker_impl(
 
         batch = message.batch
         if device.type == "cuda":
-            for name in _MODEL_TENSOR_NAMES:
+            for name in _GPU_TENSOR_NAMES:
                 batch[name] = batch[name].to(device, non_blocking=True)
             autocast = torch.amp.autocast("cuda", dtype=torch.bfloat16)
         else:
+            _prepare_prediction_indices(batch)
             autocast = contextlib.nullcontext()
 
         started = time.perf_counter()
@@ -872,9 +880,9 @@ def _gpu_worker_impl(
             preds, methy = _extract_predictions(
                 batch["decoder_input_ids"],
                 logits,
-                batch["patch_pos"],
-                tokenizer["-"],
-                tokenizer["+"],
+                batch["batch_indices"],
+                batch["pos_indices"],
+                label_indices,
             )
         if profile_timing and device.type == "cuda":
             torch.cuda.synchronize(device)
