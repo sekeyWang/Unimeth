@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from unimeth.inference.feature_pipeline import NormalizationCheckResult
+from unimeth.inference.profiling import batch_profile, create_profile_directory
 from unimeth.inference.progress import RecordCompletionTracker, format_compact_count
 from unimeth.inference.resume import ReaderCursor
 
@@ -851,63 +852,72 @@ def _gpu_worker_impl(
         )
         prefetch_thread.start()
 
-    while True:
-        message = _get_bounded(input_queue, stop_event)
-        if isinstance(message, _PrefetchFailure):
-            raise message.error
-        if isinstance(message, ModelStreamEnd):
-            break
-        if not isinstance(message, ModelBatch):
-            raise TypeError(f"unexpected model message: {type(message).__name__}")
+    with batch_profile(getattr(args, "_profile_dir", None), device) as profile:
+        while True:
+            message = _get_bounded(input_queue, stop_event)
+            if isinstance(message, _PrefetchFailure):
+                raise message.error
+            if isinstance(message, ModelStreamEnd):
+                break
+            if not isinstance(message, ModelBatch):
+                raise TypeError(f"unexpected model message: {type(message).__name__}")
 
-        batch = message.batch
-        if device.type == "cuda":
-            for name in _GPU_TENSOR_NAMES:
-                batch[name] = batch[name].to(device, non_blocking=True)
-            autocast = torch.amp.autocast("cuda", dtype=torch.bfloat16)
-        else:
-            _prepare_prediction_indices(batch)
-            autocast = contextlib.nullcontext()
+            batch = message.batch
+            if profile is not None:
+                profile.prepare(batch)
+            if device.type == "cuda":
+                for name in _GPU_TENSOR_NAMES:
+                    batch[name] = batch[name].to(device, non_blocking=True)
+                autocast = torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            else:
+                _prepare_prediction_indices(batch)
+                autocast = contextlib.nullcontext()
 
-        started = time.perf_counter()
-        with torch.inference_mode(), autocast:
-            logits = model(
-                signals=batch["signals"],
-                encoder_mask=batch["encoder_mask"],
-                decoder_input_ids=batch["decoder_input_ids"],
-                signal_pos=batch["signal_pos"],
+            started = time.perf_counter()
+            with torch.inference_mode(), autocast:
+                if profile is not None:
+                    profile.start_forward()
+                logits = model(
+                    signals=batch["signals"],
+                    encoder_mask=batch["encoder_mask"],
+                    decoder_input_ids=batch["decoder_input_ids"],
+                    signal_pos=batch["signal_pos"],
+                )
+                if profile is not None:
+                    profile.end_forward()
+                preds, methy = _extract_predictions(
+                    batch["decoder_input_ids"],
+                    logits,
+                    batch["batch_indices"],
+                    batch["pos_indices"],
+                    label_indices,
+                )
+            if profile_timing and device.type == "cuda":
+                torch.cuda.synchronize(device)
+            model_seconds += time.perf_counter() - started
+
+            preds_np = preds.float().cpu().numpy()
+            methy_np = methy.long().cpu().numpy()
+            if profile is not None:
+                profile.write(message.batch_id, len(preds_np))
+            result = PredictionBatch(
+                batch_id=message.batch_id,
+                preds=preds_np,
+                methy=methy_np,
+                read_ids=batch["read_id"],
+                chrs=batch.get("chr"),
+                strands=batch.get("strand"),
+                ref_pos=batch.get("ref_pos"),
+                read_pos=batch["read_pos"],
+                labels=batch.get("labels"),
+                patch_pos=batch["patch_pos"],
+                patch_idx=batch["patch_idx"],
+                total_patches=batch["total_patches"],
+                output_record_keys=batch["output_record_key"],
             )
-            preds, methy = _extract_predictions(
-                batch["decoder_input_ids"],
-                logits,
-                batch["batch_indices"],
-                batch["pos_indices"],
-                label_indices,
-            )
-        if profile_timing and device.type == "cuda":
-            torch.cuda.synchronize(device)
-        model_seconds += time.perf_counter() - started
-
-        preds_np = preds.float().cpu().numpy()
-        methy_np = methy.long().cpu().numpy()
-        result = PredictionBatch(
-            batch_id=message.batch_id,
-            preds=preds_np,
-            methy=methy_np,
-            read_ids=batch["read_id"],
-            chrs=batch.get("chr"),
-            strands=batch.get("strand"),
-            ref_pos=batch.get("ref_pos"),
-            read_pos=batch["read_pos"],
-            labels=batch.get("labels"),
-            patch_pos=batch["patch_pos"],
-            patch_idx=batch["patch_idx"],
-            total_patches=batch["total_patches"],
-            output_record_keys=batch["output_record_key"],
-        )
-        _put_bounded(prediction_queue, result, stop_event)
-        batches += 1
-        sites += result.site_count
+            _put_bounded(prediction_queue, result, stop_event)
+            batches += 1
+            sites += result.site_count
 
     if prefetch_thread is not None:
         prefetch_thread.join()
@@ -1721,6 +1731,10 @@ class MultiprocessInferencePipeline:
                 )
             if prepare is not None:
                 prepare()
+            self.args._profile_dir = None
+            if os.environ.get("UNIMETH_PROFILE") == "1":
+                self.args._profile_dir = create_profile_directory(self._final_output_paths()[0])
+                logger.info("Batch profiles: %s", self.args._profile_dir)
             if start_writing is not None:
                 start_writing.release()
             reader = context.Process(
