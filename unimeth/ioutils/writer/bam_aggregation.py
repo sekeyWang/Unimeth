@@ -11,6 +11,7 @@ import time
 import logging
 from array import array
 from collections import OrderedDict, defaultdict
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, List, Any
 
@@ -90,7 +91,12 @@ class AggregationBAMWriter:
         self.pending_offsets = pending_offsets
         template = pysam.AlignmentFile(template_bam_path, "rb", check_sq=False)
         try:
-            self.header = template.header.to_dict()
+            header = template.header
+            self.header = (
+                header.to_dict()
+                if hasattr(header, "to_dict")
+                else deepcopy(header)
+            )
         finally:
             template.close()
         hd = self.header.setdefault("HD", {"VN": "1.6"})
