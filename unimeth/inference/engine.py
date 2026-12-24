@@ -12,9 +12,19 @@ class InferenceEngine:
     def __init__(self, args):
         self.args = args
 
-    def _prepare_signal_routing(self) -> None:
-        """Resolve BAM semantics and prepare signal-file routing."""
+    def _resolve_bam_mode(self) -> None:
         from unimeth.ioutils.reader.bam_stream import resolve_bam_mode_from_path
+
+        requested_mode = getattr(self.args, "bam_mode", "auto")
+        resolved_mode, auto_detected = resolve_bam_mode_from_path(
+            self.args.bam_dir, requested_mode=requested_mode, threads=1,
+        )
+        self.args.resolved_bam_mode = resolved_mode
+        source = "auto-detected" if auto_detected else "configured"
+        logger.info("BAM mode: %s (%s)", resolved_mode, source)
+
+    def _prepare_signal_routing(self) -> None:
+        """Prepare signal-file routing only when there is inference work."""
         from unimeth.ioutils.reader.raw_signal import collect_signal_paths
         from unimeth.ioutils.reader.signal_index import (
             prepare_signal_routing,
@@ -32,16 +42,6 @@ class InferenceEngine:
                 self.args.signal_dir,
                 getattr(self.args, "signal_index", None),
             )
-
-        requested_mode = getattr(self.args, "bam_mode", "auto")
-        resolved_mode, auto_detected = resolve_bam_mode_from_path(
-            self.args.bam_dir,
-            requested_mode=requested_mode,
-            threads=1,
-        )
-        self.args.resolved_bam_mode = resolved_mode
-        source = "auto-detected" if auto_detected else "configured"
-        logger.info("BAM mode: %s (%s)", resolved_mode, source)
 
         def log_index_progress(progress) -> None:
             if progress.files_completed == 0:
@@ -80,5 +80,5 @@ class InferenceEngine:
 
         pipeline = MultiprocessInferencePipeline(self.args, output_format)
         pipeline.validate_launch()
-        self._prepare_signal_routing()
-        return pipeline.run()
+        self._resolve_bam_mode()
+        return pipeline.run(prepare=self._prepare_signal_routing)

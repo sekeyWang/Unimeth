@@ -80,24 +80,32 @@ def add_tokens(bases, signal_event, pred_pos, ref_pos=None, bis_label=None,
     Returns:
         Tuple of (data_dict, meta_data)
     """
+    new_bases, new_signal_event = [], []
     meta_data = []
-    for i in reversed(range(len(pred_pos))):
-        bis_l = -1 if bis_label is None else bis_label[i]
-        pos_r = None if ref_pos is None else ref_pos[i]
-        pos_p = pred_pos[i]
-        
+    start = 0
+    for i, pos_p in enumerate(pred_pos):
         methy_type = get_methy_type(bases, pos_p, detect_cpg, detect_chg, detect_chh, detect_m6a)
-        
-        if methy_type is not None:
-            bases.insert(pos_p+1, methy_type)
-            signal_event.insert(pos_p+1, [])
-            meta_data.append({
-                'ref_pos': pos_r,
-                'labels': bis_l,
-                'read_pos': pos_p,
-            })
-    
-    meta_data = meta_data[::-1]
+        if methy_type is None:
+            continue
+
+        end = pos_p + 1
+        new_bases.extend(bases[start:end])
+        new_signal_event.extend(signal_event[start:end])
+        new_bases.append(methy_type)
+        new_signal_event.append([])
+        meta_data.append({
+            'ref_pos': None if ref_pos is None else ref_pos[i],
+            'labels': -1 if bis_label is None else bis_label[i],
+            'read_pos': pos_p,
+        })
+        start = end
+
+    if meta_data:
+        new_bases.extend(bases[start:])
+        new_signal_event.extend(signal_event[start:])
+        bases[:] = new_bases
+        signal_event[:] = new_signal_event
+
     data_dict = {
         'bases': bases,
         'signal_event': signal_event,
