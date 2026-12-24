@@ -1,9 +1,12 @@
 Changelog
 =========
 
-Unreleased
-----------
-- Add ``--sort_bam no`` to skip sorting and indexing aligned BAM output
+v0.3.5
+------
+- Add ``--sort_bam no`` to skip BAM sorting and indexing
+- Restore and improve BAM inference ``--resume``
+- Fix and optimize methylation token insertion
+- Optimize inference speed and add optional profiling
 
 v0.3.4
 ------
