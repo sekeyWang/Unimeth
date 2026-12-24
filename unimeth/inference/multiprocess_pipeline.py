@@ -18,10 +18,12 @@ import threading
 import time
 import traceback
 from dataclasses import asdict, dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
 from unimeth.inference.feature_pipeline import NormalizationCheckResult
+from unimeth.inference.profiling import batch_profile, create_profile_directory
 from unimeth.inference.progress import RecordCompletionTracker, format_compact_count
 from unimeth.inference.resume import ReaderCursor
 
@@ -87,14 +89,17 @@ def resolve_pipeline_layout(
     )
 
 
-def should_sort_and_index_bam(args) -> bool:
-    """Return whether the resolved streaming BAM mode requires coordinates."""
+def _is_aligned_bam(args) -> bool:
     bam_mode = getattr(args, "resolved_bam_mode", None)
     if bam_mode is None:
         bam_mode = getattr(args, "bam_mode", None)
     if bam_mode not in ("aligned", "unaligned"):
         raise RuntimeError("BAM mode must be resolved before starting inference")
     return bam_mode == "aligned"
+
+
+def should_sort_and_index_bam(args) -> bool:
+    return _is_aligned_bam(args) and getattr(args, "sort_bam", True)
 
 
 @dataclass(frozen=True)
@@ -362,6 +367,7 @@ _MODEL_TENSOR_NAMES = (
     "decoder_input_ids",
     "signal_pos",
 )
+_GPU_TENSOR_NAMES = _MODEL_TENSOR_NAMES + ("batch_indices", "pos_indices")
 _BAM_UNUSED_BATCH_FIELDS = (
     "chr",
     "strand",
@@ -420,6 +426,21 @@ def _configure_batcher_torch_threads(torch_module) -> None:
     torch_module.set_num_interop_threads(1)
 
 
+def _prepare_prediction_indices(batch: dict[str, Any]) -> None:
+    """Flatten sites in writer order after the batch reaches the model worker."""
+    import numpy as np
+    import torch
+
+    patch_pos = batch["patch_pos"]
+    site_counts = [len(positions) for positions in patch_pos]
+    batch_indices = np.repeat(np.arange(len(patch_pos), dtype=np.int64), site_counts)
+    pos_indices = np.fromiter(
+        chain.from_iterable(patch_pos), dtype=np.int64, count=sum(site_counts),
+    )
+    batch["batch_indices"] = torch.from_numpy(batch_indices)
+    batch["pos_indices"] = torch.from_numpy(pos_indices)
+
+
 def _prefetch_model_batches(
     model_queue,
     prefetch_queue,
@@ -433,7 +454,8 @@ def _prefetch_model_batches(
         while True:
             message = _get_bounded(model_queue, stop_event)
             if isinstance(message, ModelBatch):
-                for name in _MODEL_TENSOR_NAMES:
+                _prepare_prediction_indices(message.batch)
+                for name in _GPU_TENSOR_NAMES:
                     message.batch[name] = message.batch[name].pin_memory()
             _put_bounded(prefetch_queue, message, stop_event)
             if isinstance(message, ModelStreamEnd):
@@ -756,35 +778,21 @@ def _batcher_worker_impl(
 def _extract_predictions(
     decoder_input_ids,
     logits,
-    patch_pos,
-    unmethylated_idx: int,
-    methylated_idx: int,
+    batch_indices,
+    pos_indices,
+    label_indices,
 ):
-    """Extract site probabilities without depending on an engine instance."""
+    """Extract site probabilities using index tensors on the same device as logits."""
     import torch
 
-    device = logits.device
-    site_counts = [len(positions) for positions in patch_pos]
-    total_sites = sum(site_counts)
-    if total_sites == 0:
+    if pos_indices.numel() == 0:
         return (
-            torch.tensor([], device=device),
-            torch.tensor([], device=device, dtype=torch.long),
+            torch.empty(0, device=logits.device, dtype=torch.float32),
+            torch.empty(0, device=logits.device, dtype=torch.long),
         )
 
-    batch_indices = torch.arange(
-        logits.shape[0],
-        device=device,
-    ).repeat_interleave(torch.as_tensor(site_counts, device=device))
-    pos_indices = torch.cat(
-        [
-            torch.as_tensor(positions, device=device)
-            for positions in patch_pos
-            if len(positions) > 0
-        ]
-    )
     selected_logits = logits[batch_indices, pos_indices]
-    relevant_logits = selected_logits[:, [unmethylated_idx, methylated_idx]]
+    relevant_logits = selected_logits.index_select(-1, label_indices)
     preds = torch.softmax(relevant_logits, dim=-1)[:, 1]
     methy = decoder_input_ids[batch_indices, pos_indices]
     return preds, methy
@@ -818,6 +826,9 @@ def _gpu_worker_impl(
         attention_backend="sdpa",
     )
     model.eval()
+    label_indices = torch.tensor(
+        [tokenizer["-"], tokenizer["+"]], dtype=torch.long, device=device,
+    )
     status_queue.put(GPUWorkerReady(worker_id, str(device)))
 
     batches = 0
@@ -841,62 +852,72 @@ def _gpu_worker_impl(
         )
         prefetch_thread.start()
 
-    while True:
-        message = _get_bounded(input_queue, stop_event)
-        if isinstance(message, _PrefetchFailure):
-            raise message.error
-        if isinstance(message, ModelStreamEnd):
-            break
-        if not isinstance(message, ModelBatch):
-            raise TypeError(f"unexpected model message: {type(message).__name__}")
+    with batch_profile(getattr(args, "_profile_dir", None), device) as profile:
+        while True:
+            message = _get_bounded(input_queue, stop_event)
+            if isinstance(message, _PrefetchFailure):
+                raise message.error
+            if isinstance(message, ModelStreamEnd):
+                break
+            if not isinstance(message, ModelBatch):
+                raise TypeError(f"unexpected model message: {type(message).__name__}")
 
-        batch = message.batch
-        if device.type == "cuda":
-            for name in _MODEL_TENSOR_NAMES:
-                batch[name] = batch[name].to(device, non_blocking=True)
-            autocast = torch.amp.autocast("cuda", dtype=torch.bfloat16)
-        else:
-            autocast = contextlib.nullcontext()
+            batch = message.batch
+            if profile is not None:
+                profile.prepare(batch)
+            if device.type == "cuda":
+                for name in _GPU_TENSOR_NAMES:
+                    batch[name] = batch[name].to(device, non_blocking=True)
+                autocast = torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            else:
+                _prepare_prediction_indices(batch)
+                autocast = contextlib.nullcontext()
 
-        started = time.perf_counter()
-        with torch.inference_mode(), autocast:
-            logits = model(
-                signals=batch["signals"],
-                encoder_mask=batch["encoder_mask"],
-                decoder_input_ids=batch["decoder_input_ids"],
-                signal_pos=batch["signal_pos"],
+            started = time.perf_counter()
+            with torch.inference_mode(), autocast:
+                if profile is not None:
+                    profile.start_forward()
+                logits = model(
+                    signals=batch["signals"],
+                    encoder_mask=batch["encoder_mask"],
+                    decoder_input_ids=batch["decoder_input_ids"],
+                    signal_pos=batch["signal_pos"],
+                )
+                if profile is not None:
+                    profile.end_forward()
+                preds, methy = _extract_predictions(
+                    batch["decoder_input_ids"],
+                    logits,
+                    batch["batch_indices"],
+                    batch["pos_indices"],
+                    label_indices,
+                )
+            if profile_timing and device.type == "cuda":
+                torch.cuda.synchronize(device)
+            model_seconds += time.perf_counter() - started
+
+            preds_np = preds.float().cpu().numpy()
+            methy_np = methy.long().cpu().numpy()
+            if profile is not None:
+                profile.write(message.batch_id, len(preds_np))
+            result = PredictionBatch(
+                batch_id=message.batch_id,
+                preds=preds_np,
+                methy=methy_np,
+                read_ids=batch["read_id"],
+                chrs=batch.get("chr"),
+                strands=batch.get("strand"),
+                ref_pos=batch.get("ref_pos"),
+                read_pos=batch["read_pos"],
+                labels=batch.get("labels"),
+                patch_pos=batch["patch_pos"],
+                patch_idx=batch["patch_idx"],
+                total_patches=batch["total_patches"],
+                output_record_keys=batch["output_record_key"],
             )
-            preds, methy = _extract_predictions(
-                batch["decoder_input_ids"],
-                logits,
-                batch["patch_pos"],
-                tokenizer["-"],
-                tokenizer["+"],
-            )
-        if profile_timing and device.type == "cuda":
-            torch.cuda.synchronize(device)
-        model_seconds += time.perf_counter() - started
-
-        preds_np = preds.float().cpu().numpy()
-        methy_np = methy.long().cpu().numpy()
-        result = PredictionBatch(
-            batch_id=message.batch_id,
-            preds=preds_np,
-            methy=methy_np,
-            read_ids=batch["read_id"],
-            chrs=batch.get("chr"),
-            strands=batch.get("strand"),
-            ref_pos=batch.get("ref_pos"),
-            read_pos=batch["read_pos"],
-            labels=batch.get("labels"),
-            patch_pos=batch["patch_pos"],
-            patch_idx=batch["patch_idx"],
-            total_patches=batch["total_patches"],
-            output_record_keys=batch["output_record_key"],
-        )
-        _put_bounded(prediction_queue, result, stop_event)
-        batches += 1
-        sites += result.site_count
+            _put_bounded(prediction_queue, result, stop_event)
+            batches += 1
+            sites += result.site_count
 
     if prefetch_thread is not None:
         prefetch_thread.join()
@@ -1065,6 +1086,7 @@ def _writer_worker_impl(
     failed = True
     try:
         if bam_work is not None:
+            sort_bam = should_sort_and_index_bam(args)
             Path(bam_work).parent.mkdir(parents=True, exist_ok=True)
             bam_writer = stack.enter_context(
                 AggregationBAMWriter(
@@ -1179,7 +1201,7 @@ def _writer_worker_impl(
             bam_final,
             bam_work,
             threads=bam_finalize_threads,
-            sort_and_index=should_sort_and_index_bam(args),
+            sort_and_index=sort_bam,
             index_threads=bam_finalize_threads,
         )
     if tsv_work is not None:
@@ -1709,6 +1731,10 @@ class MultiprocessInferencePipeline:
                 )
             if prepare is not None:
                 prepare()
+            self.args._profile_dir = None
+            if os.environ.get("UNIMETH_PROFILE") == "1":
+                self.args._profile_dir = create_profile_directory(self._final_output_paths()[0])
+                logger.info("Batch profiles: %s", self.args._profile_dir)
             if start_writing is not None:
                 start_writing.release()
             reader = context.Process(
@@ -1843,8 +1869,10 @@ class MultiprocessInferencePipeline:
                             logger.info("Finalizing BAM output...")
                     elif isinstance(message, WriterDone):
                         writer_done = message
-                        if resume:
-                            logger.info("Output finalized: %s", message.bam_path)
+                        logger.info(
+                            "Output finalized: %s",
+                            message.bam_path or message.tsv_path,
+                        )
             finally:
                 progress.close()
 

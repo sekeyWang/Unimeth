@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.nn import CrossEntropyLoss
 from transformers import BartForConditionalGeneration, BartConfig
@@ -72,6 +73,13 @@ class UniMeth(nn.Module):
             ):
         x = self.processor(signals)
         x = self.pos_encoder(x, signal_pos)
+        if self.mode == 'inference' and x.is_cuda:
+            # Align the BART input without changing the signal or its positions.
+            pad_len = (-x.size(1)) % 8
+            if pad_len:
+                x = F.pad(x, (0, 0, 0, pad_len))
+                encoder_mask = F.pad(encoder_mask, (0, pad_len))
+
         if self.mode == 'pretrain':
             decoder_mask = None
         else:
@@ -86,6 +94,7 @@ class UniMeth(nn.Module):
             labels=labels,
             decoder_input_ids=decoder_input_ids,
             decoder_attention_mask=decoder_mask,
+            use_cache=False if self.mode == 'inference' else None,
         )
         return outputs
     
